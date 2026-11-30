@@ -16,7 +16,8 @@ const (
 	MaintenanceReservationStreaming = "streaming"
 	MaintenanceReservationSnapshot  = "snapshot"
 	// Ownership work locks registry rows also used by worker heartbeats.
-	// Bound the whole transaction/retry sequence well below the default lease.
+	// Bound each transaction/retry sequence well below the default lease.
+	// Startup reservations can retry an expired sequence with a fresh budget.
 	maintenanceOwnershipTimeout = 5 * time.Second
 )
 
@@ -112,10 +113,8 @@ func (s *IcebergMaintenanceStore) SyncMaintenanceReservations(
 	selectors []IcebergMaintenanceReservationSelector,
 	now time.Time,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, maintenanceOwnershipTimeout)
-	defer cancel()
-	return retryMaintenanceTransaction(ctx, func() error {
-		return s.syncMaintenanceReservations(ctx, ownerJobID, submissionID, kind, selectors, now)
+	return retryMaintenanceOwnershipReservation(ctx, maintenanceOwnershipTimeout, func(attemptCtx context.Context) error {
+		return s.syncMaintenanceReservations(attemptCtx, ownerJobID, submissionID, kind, selectors, now)
 	})
 }
 
