@@ -5,12 +5,49 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"time"
 
 	drivermysql "github.com/go-sql-driver/mysql"
 )
 
 const maintenanceTransactionMaxAttempts = 5
+
+// Startup reservations are idempotent and fenced by the current submission.
+// A deadline can make database/sql roll back before Commit, which may report
+// ErrTxDone rather than DeadlineExceeded. Retry expired attempts or exhausted
+// lock retries under a live parent, with a fresh short transaction budget. Keep
+// releases and heartbeat-related transactions on their existing short budget.
+func retryMaintenanceOwnershipReservation(ctx context.Context, attemptTimeout time.Duration, operation func(context.Context) error) error {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		err := retryMaintenanceTransaction(attemptCtx, func() error { return operation(attemptCtx) })
+		attemptErr := attemptCtx.Err()
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if parentErr := ctx.Err(); parentErr != nil {
+			return parentErr
+		}
+		if !errors.Is(attemptErr, context.DeadlineExceeded) && !isRetryableMaintenanceTransactionError(err) {
+			return err
+		}
+		if attempt == maintenanceTransactionMaxAttempts-1 {
+			return fmt.Errorf("maintenance ownership reservation exhausted %d transaction attempts: %w", maintenanceTransactionMaxAttempts, errors.Join(attemptErr, err))
+		}
+		timer := time.NewTimer(100 * time.Millisecond * time.Duration(1<<attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 // A cancelled MySQL query can remain blocked on the server after the client
 // connection closes. Limit server-side row-lock waits too, and restore the

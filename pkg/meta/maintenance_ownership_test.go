@@ -292,3 +292,53 @@ func activeMaintenanceReservationCount(t *testing.T, store *IcebergMaintenanceSt
 	}
 	return count
 }
+
+func TestMaintenanceReservationRetriesExpiredTransaction(t *testing.T) {
+	store, catalog, tableKey := newMaintenanceOwnershipIntegrationStore(t)
+	owner := "retry-" + catalog
+	seedCurrentOwnershipJob(t, store, owner, "submission-1")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO iceberg_maintenance_catalog_guards (catalog, updated_at) VALUES (?, UTC_TIMESTAMP(6))`, catalog); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback()
+	var locked string
+	if err := blocker.QueryRowContext(ctx, `SELECT catalog FROM iceberg_maintenance_catalog_guards WHERE catalog=? FOR UPDATE`, catalog).Scan(&locked); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- store.SyncMaintenanceReservations(ctx, owner, "submission-1", MaintenanceReservationStreaming,
+			[]IcebergMaintenanceReservationSelector{{Catalog: catalog, NamespacePattern: "sales", TablePattern: "orders"}}, time.Now())
+	}()
+	// Keep contention longer than the entire first attempt, including its
+	// MySQL lock-wait retries. The old implementation failed after five seconds.
+	select {
+	case err := <-result:
+		t.Fatalf("reservation stopped instead of retrying its expired transaction: %v", err)
+	case <-time.After(maintenanceOwnershipTimeout + time.Second):
+	}
+	if err := blocker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("reservation did not recover after the lock was released")
+	}
+	state, err := store.GetState(ctx, tableKey)
+	if err != nil || state == nil || state.OwnerJobID != owner {
+		t.Fatalf("state=%#v error=%v, want the fenced streaming owner", state, err)
+	}
+	if got := activeMaintenanceReservationCount(t, store, owner, "submission-1"); got != 1 {
+		t.Fatalf("active reservations=%d, want exactly one", got)
+	}
+}
