@@ -65,6 +65,7 @@ type JobProgress struct {
 	RecoveryLastError       string `json:"recovery_last_error,omitempty"`
 	RecoveryCheckpoint      string `json:"recovery_checkpoint,omitempty"`
 	RecoveryStartedAt       string `json:"recovery_started_at,omitempty"`
+	RecoveryNextAttemptAt   string `json:"recovery_next_attempt_at,omitempty"`
 }
 
 type Checkpoint struct {
@@ -120,11 +121,14 @@ type CheckpointBinlogDiagnostics struct {
 }
 
 type Job struct {
-	displayName   string
-	displayConfig *config.JobConfig
-	Config        *config.JobConfig
-	Created       time.Time
-	Updated       time.Time
+	connectionRecovery bool
+	stopRequested      bool
+	recoveryAttempts   int
+	displayName        string
+	displayConfig      *config.JobConfig
+	Config             *config.JobConfig
+	Created            time.Time
+	Updated            time.Time
 
 	mu                   sync.RWMutex
 	status               JobStatus
@@ -879,6 +883,18 @@ func (j *Job) syncProgressForStatusLocked(status JobStatus) {
 		j.progress = finalizeJobProgress(j.progress, "paused", "Job paused at a committed checkpoint")
 	case JobStatusStopped:
 		j.progress = finalizeJobProgress(j.progress, "stopped", "Job stopped")
+	case JobStatusRecovering:
+		j.progress = finalizeJobProgress(j.progress, "recovering", "Waiting to resume CDC")
+		j.progress.RecoveryStatus = "RECOVERING"
+		j.progress.RecoveryAttempts = j.recoveryAttempts + 1
+		if n := len(j.errors); n > 0 {
+			j.progress.Detail = j.errors[n-1].Message
+		}
+	case JobStatusBlocked:
+		j.progress = finalizeJobProgress(j.progress, "blocked", "Automatic recovery blocked")
+		if n := len(j.errors); n > 0 {
+			j.progress.Detail = j.errors[n-1].Message
+		}
 	case JobStatusFailed:
 		j.progress = finalizeJobProgress(j.progress, "failed", "Job failed")
 	case JobStatusDone:
@@ -942,6 +958,10 @@ func (j *Job) updateProgress(info connector.ProgressInfo) {
 	}
 
 	j.mu.Lock()
+	if (j.status == JobStatusRecovering || j.status == JobStatusBlocked) && progress.Phase != "recovering" && progress.Phase != "blocked" {
+		j.mu.Unlock()
+		return
+	}
 	previousPhase := ""
 	if j.progress != nil {
 		previousPhase = j.progress.Phase
@@ -1209,8 +1229,7 @@ func (j *Job) failStart(component string, err error, cancel context.CancelFunc) 
 	if err == nil {
 		return nil
 	}
-	j.addError(component, err)
-	j.setStatus(JobStatusFailed)
+	j.failRun(component, err)
 	if cancel != nil {
 		cancel()
 	}
@@ -1239,6 +1258,9 @@ func (j *Job) recoverPipelinePanic(component string, cancel context.CancelFunc) 
 
 // requestStop makes cancellation visible immediately while the pipeline drains.
 func (j *Job) requestStop() bool {
+	j.mu.Lock()
+	j.stopRequested = true
+	j.mu.Unlock()
 	cancel := j.takeCancel()
 	if cancel != nil {
 		cancel()
@@ -1609,6 +1631,7 @@ func (j *Job) startWithMode(mode config.JobMode) (err error) {
 
 	j.mu.Lock()
 	j.runMode = effectiveMode
+	j.stopRequested = false
 	j.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1785,8 +1808,7 @@ func (j *Job) startWithMode(mode config.JobMode) (err error) {
 			if ctx.Err() != nil {
 				return
 			}
-			j.addError("system", err)
-			j.setStatus(JobStatusFailed)
+			j.failRun("system", err)
 			cancel()
 			return
 		}
@@ -1806,8 +1828,7 @@ func (j *Job) startWithMode(mode config.JobMode) (err error) {
 			if ctx.Err() != nil {
 				return
 			}
-			j.addError("source", err)
-			j.setStatus(JobStatusFailed)
+			j.failRun("source", err)
 			cancel()
 			return
 		}
@@ -1823,8 +1844,7 @@ func (j *Job) startWithMode(mode config.JobMode) (err error) {
 			if ctx.Err() != nil {
 				return
 			}
-			j.addError("sink", err)
-			j.setStatus(JobStatusFailed)
+			j.failRun("sink", err)
 			cancel()
 			return
 		}

@@ -119,6 +119,8 @@ export function statusPill(status) {
     DEGRADED: ['border-amber-200 bg-amber-50 text-amber-800', 'bg-amber-500'],
     STALE: ['border-rose-200 bg-rose-50 text-rose-800', 'bg-rose-500'],
     CRITICAL: ['border-rose-200 bg-rose-50 text-rose-800', 'bg-rose-500'],
+    RECOVERING: ['border-amber-200 bg-amber-50 text-amber-800', 'bg-amber-500'],
+    BLOCKED: ['border-rose-200 bg-rose-50 text-rose-800', 'bg-rose-500'],
     FAILED: ['border-rose-200 bg-rose-50 text-rose-800', 'bg-rose-500'],
     STOPPED: ['border-slate-200 bg-slate-100 text-slate-700', 'bg-slate-400'],
     DONE: ['border-blue-200 bg-blue-50 text-blue-800', 'bg-blue-500'],
@@ -138,6 +140,9 @@ export function progressPill(progress) {
     done: 'DONE',
     stopped: 'STOPPED',
     failed: 'FAILED',
+    recovering: 'RECOVERING',
+    blocked: 'BLOCKED',
+    stopping: 'STOPPING',
   };
   const classMap = {
     queued: 'border-sky-200 bg-sky-50 text-sky-800',
@@ -147,6 +152,8 @@ export function progressPill(progress) {
     streaming: 'border-emerald-200 bg-emerald-50 text-emerald-800',
     done: 'border-blue-200 bg-blue-50 text-blue-800',
     stopped: 'border-slate-200 bg-slate-100 text-slate-700',
+    recovering: 'border-amber-200 bg-amber-50 text-amber-800',
+    blocked: 'border-rose-200 bg-rose-50 text-rose-800',
     failed: 'border-rose-200 bg-rose-50 text-rose-800',
   };
   const label = labelMap[phase] || 'PROGRESS';
@@ -159,6 +166,10 @@ export function progressMetaParts(progress) {
   const totalTables = Number(progress?.total_tables);
   const currentTableRows = Number(progress?.current_table_rows);
   const metaParts = [];
+  if (progress?.phase === 'recovering') {
+    if (Number(progress.recovery_attempts) > 0) metaParts.push(`Attempt ${fmtWholeNumber(progress.recovery_attempts)}`);
+    if (progress.recovery_next_attempt_at) metaParts.push(`Retry after ${formatDateTime(progress.recovery_next_attempt_at)}`);
+  }
 
   if (Number.isFinite(currentTableIndex) && currentTableIndex > 0 && Number.isFinite(totalTables) && totalTables > 0) {
     metaParts.push(`Table ${fmtWholeNumber(currentTableIndex)}/${fmtWholeNumber(totalTables)}`);
@@ -440,8 +451,8 @@ export function sleep(ms) {
 // from being mistaken for activity by a stopped or stopping pipeline.
 export function jobRuntimeProgress(job) {
  const status=String(job?.status||'').toUpperCase();
- const summaries={STOPPING:'Stopping job',STOPPED:'Job stopped',PAUSED:'Job paused',FAILED:'Job failed',DONE:'Job complete'};
- if (summaries[status]) return {phase:status.toLowerCase(),summary:summaries[status]};
+ const summaries={RECOVERING:'Waiting to resume CDC',BLOCKED:'Automatic recovery blocked',STOPPING:'Stopping job',STOPPED:'Job stopped',PAUSED:'Job paused',FAILED:'Job failed',DONE:'Job complete'};
+ if (summaries[status]) return {phase:status.toLowerCase(),summary:summaries[status],detail:job?.progress?.detail,recovery_attempts:job?.progress?.recovery_attempts,recovery_next_attempt_at:job?.progress?.recovery_next_attempt_at};
  if(status==='QUEUED') return {phase:'queued',summary:job?.progress?.phase==='queued' ? job.progress.summary : 'Waiting in queue'};
  return job?.progress;
 }

@@ -38,14 +38,16 @@ type PersistedJob struct {
 	DesiredState  DesiredState
 	ExecutionRole JobExecutionRole
 	// ResumeRequested distinguishes a resubmit from a new queued job.
-	ResumeRequested bool
-	LeaseOwner      string
-	LeaseUntil      time.Time
-	LastStatus      string
-	Errors          []PersistedJobError
-	ProgressJSON    []byte
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ResumeRequested  bool
+	RecoveryAttempts int
+	RecoveryNextAt   time.Time
+	LeaseOwner       string
+	LeaseUntil       time.Time
+	LastStatus       string
+	Errors           []PersistedJobError
+	ProgressJSON     []byte
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 type PersistedJobError struct {
@@ -206,6 +208,8 @@ func (s *MySQLJobStore) Init(ctx context.Context) error {
 	  desired_state VARCHAR(32) NOT NULL,
 	  execution_role VARCHAR(32) NOT NULL DEFAULT 'ALL',
 	  resume_requested BOOLEAN NOT NULL DEFAULT FALSE,
+ recovery_attempts INT NOT NULL DEFAULT 0,
+ recovery_next_at DATETIME(6) NULL,
 	  lease_owner    VARCHAR(255) NULL,
 	  lease_until    DATETIME(6) NULL,
 	  last_status   VARCHAR(32) NOT NULL,
@@ -236,6 +240,8 @@ func (s *MySQLJobStore) Init(ctx context.Context) error {
 		return err
 	}
 	for _, migration := range []string{
+		`ALTER TABLE job_registry ADD COLUMN recovery_attempts INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE job_registry ADD COLUMN recovery_next_at DATETIME(6) NULL`,
 		`ALTER TABLE job_registry ADD COLUMN execution_role VARCHAR(32) NOT NULL DEFAULT 'ALL' AFTER desired_state`,
 		`ALTER TABLE job_registry ADD COLUMN resume_requested BOOLEAN NOT NULL DEFAULT FALSE AFTER execution_role`,
 		`ALTER TABLE job_registry ADD COLUMN lease_owner VARCHAR(255) NULL AFTER resume_requested`,
@@ -392,9 +398,10 @@ func (s *MySQLJobStore) SaveClaimedJob(ctx context.Context, job PersistedJob, ow
 		      ELSE ?
 		    END,
 		    errors_json=?, progress_json=?, updated_at=NOW()
-		WHERE job_id=? AND submission_id=? AND lease_owner=? AND lease_until >= UTC_TIMESTAMP(6)`,
+		WHERE job_id=? AND submission_id=? AND lease_owner=? AND lease_until >= UTC_TIMESTAMP(6)
+ AND NOT(last_status='PAUSING' AND ? IN ('RECOVERING','BLOCKED'))`,
 		nullableString(job.MetaKey), string(desired), string(executionRole),
-		status, status, string(errorsJSON), progressJSON, id, job.SubmissionID, owner)
+		status, status, string(errorsJSON), progressJSON, id, job.SubmissionID, owner, status)
 	if err != nil {
 		return false, err
 	}
@@ -404,7 +411,7 @@ func (s *MySQLJobStore) SaveClaimedJob(ctx context.Context, job PersistedJob, ow
 
 func (s *MySQLJobStore) LoadJobs(ctx context.Context) ([]PersistedJob, error) {
 	const q = `
-	SELECT job_id, submission_id, job_name, config_json, meta_key, desired_state, execution_role, resume_requested, lease_owner, lease_until, last_status, errors_json, progress_json, created_at, updated_at
+	SELECT job_id, submission_id, job_name, config_json, meta_key, desired_state, execution_role, resume_requested, lease_owner, lease_until, last_status, errors_json, progress_json, created_at, updated_at, recovery_attempts, recovery_next_at
 	FROM job_registry
 	ORDER BY created_at ASC`
 	return s.loadJobs(ctx, q)
@@ -428,7 +435,9 @@ func (s *MySQLJobStore) loadJobs(ctx context.Context, query string, args ...any)
 			errorsJSON, progressJSON                                                       sql.NullString
 			createdAt, updatedAt                                                           time.Time
 		)
-		if err := rows.Scan(&jobID, &submissionID, &name, &configJSON, &metaKey, &desiredState, &executionRole, &resumeRequested, &leaseOwner, &leaseUntil, &lastStatus, &errorsJSON, &progressJSON, &createdAt, &updatedAt); err != nil {
+		var recoveryAttempts int
+		var recoveryNextAt sql.NullTime
+		if err := rows.Scan(&jobID, &submissionID, &name, &configJSON, &metaKey, &desiredState, &executionRole, &resumeRequested, &leaseOwner, &leaseUntil, &lastStatus, &errorsJSON, &progressJSON, &createdAt, &updatedAt, &recoveryAttempts, &recoveryNextAt); err != nil {
 			return nil, err
 		}
 
@@ -450,21 +459,23 @@ func (s *MySQLJobStore) loadJobs(ctx context.Context, query string, args ...any)
 		}
 
 		out = append(out, PersistedJob{
-			ID:              jobID,
-			SubmissionID:    submissionID,
-			Name:            name,
-			MetaKey:         metaKey.String,
-			Config:          &cfg,
-			DesiredState:    DesiredState(desiredState),
-			ExecutionRole:   JobExecutionRole(executionRole),
-			ResumeRequested: resumeRequested,
-			LeaseOwner:      leaseOwner.String,
-			LeaseUntil:      leaseUntil.Time,
-			LastStatus:      lastStatus,
-			Errors:          errorHistory,
-			ProgressJSON:    []byte(progressJSON.String),
-			CreatedAt:       createdAt,
-			UpdatedAt:       updatedAt,
+			ID:               jobID,
+			SubmissionID:     submissionID,
+			Name:             name,
+			MetaKey:          metaKey.String,
+			Config:           &cfg,
+			DesiredState:     DesiredState(desiredState),
+			ExecutionRole:    JobExecutionRole(executionRole),
+			ResumeRequested:  resumeRequested,
+			RecoveryAttempts: recoveryAttempts,
+			RecoveryNextAt:   recoveryNextAt.Time,
+			LeaseOwner:       leaseOwner.String,
+			LeaseUntil:       leaseUntil.Time,
+			LastStatus:       lastStatus,
+			Errors:           errorHistory,
+			ProgressJSON:     []byte(progressJSON.String),
+			CreatedAt:        createdAt,
+			UpdatedAt:        updatedAt,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -474,6 +485,10 @@ func (s *MySQLJobStore) loadJobs(ctx context.Context, query string, args ...any)
 }
 
 func (s *MySQLJobStore) ClaimJobs(ctx context.Context, role JobExecutionRole, owner string, limit int, leaseDuration time.Duration) ([]PersistedJob, error) {
+	return s.ClaimJobsExcluding(ctx, role, owner, limit, leaseDuration, nil)
+}
+
+func (s *MySQLJobStore) ClaimJobsExcluding(ctx context.Context, role JobExecutionRole, owner string, limit int, leaseDuration time.Duration, excluded []string) ([]PersistedJob, error) {
 	if role != JobExecutionRoleSnapshot && role != JobExecutionRoleStreaming {
 		return nil, fmt.Errorf("unsupported worker role %q", role)
 	}
@@ -492,14 +507,23 @@ func (s *MySQLJobStore) ClaimJobs(ctx context.Context, role JobExecutionRole, ow
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.QueryContext(ctx, `
+	query := `
 		SELECT job_id
 		FROM job_registry
 		WHERE execution_role=? AND desired_state=?
+		  AND last_status <> 'PAUSING'
 		  AND (lease_until IS NULL OR lease_until < UTC_TIMESTAMP(6))
-		ORDER BY updated_at ASC
-		LIMIT ?
-		FOR UPDATE`, string(role), string(DesiredStateRunning), limit)
+ AND (recovery_next_at IS NULL OR recovery_next_at <= UTC_TIMESTAMP(6))`
+	args := []any{string(role), string(DesiredStateRunning)}
+	if len(excluded) > 0 {
+		query += " AND job_id NOT IN (" + strings.TrimSuffix(strings.Repeat("?,", len(excluded)), ",") + ")"
+		for _, id := range excluded {
+			args = append(args, id)
+		}
+	}
+	query += " ORDER BY updated_at ASC LIMIT ? FOR UPDATE"
+	args = append(args, limit)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -544,12 +568,16 @@ func (s *MySQLJobStore) ClaimJobs(ctx context.Context, role JobExecutionRole, ow
 		return nil, err
 	}
 
-	const claimedQuery = `
-	SELECT job_id, submission_id, job_name, config_json, meta_key, desired_state, execution_role, resume_requested, lease_owner, lease_until, last_status, errors_json, progress_json, created_at, updated_at
+	claimedQuery := `
+	SELECT job_id, submission_id, job_name, config_json, meta_key, desired_state, execution_role, resume_requested, lease_owner, lease_until, last_status, errors_json, progress_json, created_at, updated_at, recovery_attempts, recovery_next_at
 	FROM job_registry
-	WHERE lease_owner=? AND execution_role=? AND desired_state=? AND lease_until >= UTC_TIMESTAMP(6)
-	ORDER BY updated_at ASC`
-	return s.loadJobs(ctx, claimedQuery, owner, string(role), string(DesiredStateRunning))
+	WHERE lease_owner=? AND execution_role=? AND desired_state=? AND lease_until >= UTC_TIMESTAMP(6)`
+	claimedQuery += " AND job_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
+	claimedArgs := []any{owner, string(role), string(DesiredStateRunning)}
+	for _, id := range ids {
+		claimedArgs = append(claimedArgs, id)
+	}
+	return s.loadJobs(ctx, claimedQuery, claimedArgs...)
 }
 
 func (s *MySQLJobStore) RenewJobLease(ctx context.Context, jobID, submissionID, owner string, leaseDuration time.Duration) (bool, error) {
@@ -564,6 +592,7 @@ func (s *MySQLJobStore) RenewJobLease(ctx context.Context, jobID, submissionID, 
 		UPDATE job_registry
 		SET lease_until=TIMESTAMPADD(MICROSECOND, ?, UTC_TIMESTAMP(6))
 		WHERE job_id=? AND submission_id=? AND lease_owner=?
+ AND lease_until >= UTC_TIMESTAMP(6)
 		  AND (desired_state=? OR last_status IN ('PAUSING','STOPPING'))`,
 		leaseDuration.Microseconds(), jobID, submissionID, owner, string(DesiredStateRunning))
 	if err != nil {

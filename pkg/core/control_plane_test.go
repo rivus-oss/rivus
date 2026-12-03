@@ -60,6 +60,14 @@ func (s *memoryJobStore) RequestJobPause(_ context.Context, jobID string) (bool,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, ok := s.jobs[jobID]
+	if ok && record.DesiredState == meta.DesiredStateRunning && record.LastStatus == string(JobStatusRecovering) {
+		record.DesiredState = meta.DesiredStateStopped
+		record.LastStatus = string(JobStatusPaused)
+		record.LeaseOwner = ""
+		record.LeaseUntil = time.Time{}
+		s.jobs[jobID] = record
+		return true, nil
+	}
 	if !ok || record.DesiredState != meta.DesiredStateRunning || record.LastStatus != string(JobStatusRunning) {
 		return false, nil
 	}
@@ -77,7 +85,7 @@ func (s *memoryJobStore) RequestJobResume(_ context.Context, jobID string, role 
 		return false, nil
 	}
 	switch record.LastStatus {
-	case string(JobStatusPaused), string(JobStatusFailed), string(JobStatusStopped):
+	case string(JobStatusPaused), string(JobStatusFailed), string(JobStatusStopped), string(JobStatusBlocked):
 	default:
 		return false, nil
 	}
@@ -100,7 +108,7 @@ func (s *memoryJobStore) RequestJobFreshSnapshot(_ context.Context, jobID string
 		return false, nil
 	}
 	switch record.LastStatus {
-	case string(JobStatusPaused), string(JobStatusFailed), string(JobStatusStopped):
+	case string(JobStatusPaused), string(JobStatusFailed), string(JobStatusStopped), string(JobStatusBlocked):
 	default:
 		return false, nil
 	}

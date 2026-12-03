@@ -128,8 +128,11 @@ func (s *MySQLJobStore) RequestJobPause(ctx context.Context, jobID string) (bool
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE job_registry
-		SET last_status='PAUSING', updated_at=NOW()
-		WHERE job_id=? AND desired_state=? AND last_status='RUNNING'`,
+		SET desired_state=CASE WHEN last_status='RECOVERING' THEN 'STOPPED' ELSE desired_state END,
+ lease_owner=CASE WHEN last_status='RECOVERING' THEN NULL ELSE lease_owner END,
+ lease_until=CASE WHEN last_status='RECOVERING' THEN NULL ELSE lease_until END,
+ last_status=CASE WHEN last_status='RECOVERING' THEN 'PAUSED' ELSE 'PAUSING' END, updated_at=NOW()
+ WHERE job_id=? AND desired_state=? AND last_status IN ('RUNNING','RECOVERING')`,
 		jobID, string(DesiredStateRunning))
 	if err != nil {
 		return false, err
@@ -151,8 +154,8 @@ func (s *MySQLJobStore) RequestJobResume(ctx context.Context, jobID string, role
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE job_registry
-		SET desired_state=?, execution_role=?, resume_requested=TRUE, last_status='QUEUED', lease_owner=NULL, lease_until=NULL, updated_at=NOW()
-		WHERE job_id=? AND last_status IN ('PAUSED','FAILED','STOPPED')`,
+		SET recovery_attempts=0,recovery_next_at=NULL,desired_state=?, execution_role=?, resume_requested=TRUE, last_status='QUEUED', lease_owner=NULL, lease_until=NULL, updated_at=NOW()
+		WHERE job_id=? AND last_status IN ('PAUSED','FAILED','STOPPED','BLOCKED')`,
 		string(DesiredStateRunning), string(role), jobID)
 	if err != nil {
 		return false, err
@@ -169,8 +172,8 @@ func (s *MySQLJobStore) RequestJobFreshSnapshot(ctx context.Context, jobID strin
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE job_registry
-		SET desired_state=?, execution_role=?, resume_requested=FALSE, last_status='QUEUED', lease_owner=NULL, lease_until=NULL, updated_at=NOW()
-		WHERE job_id=? AND last_status IN ('PAUSED','FAILED','STOPPED')`,
+		SET recovery_attempts=0,recovery_next_at=NULL,desired_state=?, execution_role=?, resume_requested=FALSE, last_status='QUEUED', lease_owner=NULL, lease_until=NULL, updated_at=NOW()
+		WHERE job_id=? AND last_status IN ('PAUSED','FAILED','STOPPED','BLOCKED')`,
 		string(DesiredStateRunning), string(JobExecutionRoleSnapshot), jobID)
 	if err != nil {
 		return false, err

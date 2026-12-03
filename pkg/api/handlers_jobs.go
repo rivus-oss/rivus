@@ -190,7 +190,7 @@ func (s *Server) handleJobByID(w http.ResponseWriter, r *http.Request) {
 			case core.ErrJobNotFound:
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
 			case core.ErrJobPauseNotAllowed:
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "job can only be paused while RUNNING"})
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "job can only be paused while RUNNING or RECOVERING"})
 			case core.ErrJobManagerShuttingDown:
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 			default:
@@ -209,7 +209,7 @@ func (s *Server) handleJobByID(w http.ResponseWriter, r *http.Request) {
 			case core.ErrJobNotFound:
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
 			case core.ErrJobResubmitNotAllowed:
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "job can only be resubmitted from PAUSED, FAILED, or STOPPED"})
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "job can only be resubmitted from PAUSED, FAILED, STOPPED, or BLOCKED"})
 			case core.ErrJobStillStopping:
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "job pipeline is still stopping; retry resubmit shortly"})
 			case core.ErrJobManagerShuttingDown:

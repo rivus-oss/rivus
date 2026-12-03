@@ -80,6 +80,9 @@ func (m *JobManager) RequestCancel(id string) error {
 	if job == nil {
 		return ErrJobNotFound
 	}
+	if job.GetStatus() == JobStatusRecovering {
+		return m.cancelDurableJob(job)
+	}
 	if !m.usesDurableControl(id) {
 		return m.Cancel(id)
 	}
@@ -124,6 +127,9 @@ func setObservedJobStatus(job *Job, status JobStatus) {
 		return
 	}
 	job.mu.Lock()
+	if status == JobStatusStopped || status == JobStatusPaused {
+		job.stopRequested = true
+	}
 	_, _, _, _ = job.setStatusLocked(status)
 	job.mu.Unlock()
 }
@@ -207,7 +213,15 @@ func (m *JobManager) pauseDurableJob(job *Job) error {
 		}
 		return ErrJobPauseNotAllowed
 	}
-	setObservedJobStatus(job, JobStatusPausing)
+	state, err := store.LoadJobControl(ctx, job.Config.ID)
+	if err != nil {
+		return err
+	}
+	if state != nil && state.LastStatus == string(JobStatusPaused) {
+		setObservedJobStatus(job, JobStatusPaused)
+	} else {
+		setObservedJobStatus(job, JobStatusPausing)
+	}
 	return nil
 }
 
@@ -233,7 +247,7 @@ func (m *JobManager) resubmitDurableJob(job *Job) (*Job, error) {
 		return nil, ErrJobNotFound
 	}
 	status := parsePersistedStatus(state.LastStatus)
-	if status != JobStatusFailed && status != JobStatusStopped && status != JobStatusPaused {
+	if status != JobStatusFailed && status != JobStatusStopped && status != JobStatusPaused && status != JobStatusBlocked {
 		return nil, ErrJobResubmitNotAllowed
 	}
 	role := state.ExecutionRole

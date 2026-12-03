@@ -74,6 +74,11 @@ jobs:
           RIVUS_COMPATIBILITY_BASELINE_BINARY: ${{ runner.temp }}/rivus-ff300c0.test
         run: go test -p=1 -tags=integration ./pkg/connectors/iceberg ./pkg/meta -run '^(TestCompatibilityReal|TestCompatibilitySchemaReal|TestNativeRebuildUpgradeReal|TestJobRebuildRealMySQL)' -count=1 -v -timeout=3m
 
+      - name: Test automatic CDC connection recovery and ownership fences
+        env:
+          RIVUS_RECOVERY_INTEGRATION: "1"
+        run: go test -p=1 -tags=integration ./pkg/meta -run '^(TestJobConnectionRecoveryRealMySQL|TestWorkerFenceRealMySQL)' -count=1 -v -timeout=3m
+
       - name: Test maintenance scheduling and ownership retries
         env:
           RIVUS_TEST_MYSQL_DSN: "root:recovery-test-only@tcp(127.0.0.1:49317)/maintenance_scheduler_test?parseTime=true"
