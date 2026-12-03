@@ -110,6 +110,8 @@ type JobManager struct {
 	startingSnapshotJobs      map[string]struct{}
 	shuttingDown              bool
 	restartResumeJobs         map[string]struct{}
+	jobRecoveries             map[string]*pendingJobRecovery
+	recoveryCheck             func(context.Context, *Job) error
 }
 
 type JobManagerOption func(*JobManager)
@@ -353,6 +355,12 @@ func (m *JobManager) SubmitMany(configs []*config.JobConfig) []SubmitResult {
 }
 
 func (m *JobManager) Cancel(id string) error {
+	m.mu.RLock()
+	recovering := m.jobs[id]
+	m.mu.RUnlock()
+	if recovering != nil && recovering.GetStatus() == JobStatusRecovering {
+		return m.cancelDurableJob(recovering)
+	}
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 
@@ -378,6 +386,12 @@ func (m *JobManager) Cancel(id string) error {
 }
 
 func (m *JobManager) Pause(id string) error {
+	m.mu.RLock()
+	recovering := m.jobs[id]
+	m.mu.RUnlock()
+	if recovering != nil && recovering.GetStatus() == JobStatusRecovering {
+		return m.pauseDurableJob(recovering)
+	}
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 
@@ -413,7 +427,7 @@ func (m *JobManager) Resubmit(id string) (*Job, error) {
 	}
 
 	switch job.GetStatus() {
-	case JobStatusFailed, JobStatusStopped, JobStatusPaused:
+	case JobStatusFailed, JobStatusStopped, JobStatusPaused, JobStatusBlocked:
 		if m.workerRole != WorkerRoleAll {
 			job.setStatus(JobStatusQueued)
 			job.updateProgress(connector.ProgressInfo{
@@ -731,6 +745,7 @@ func (m *JobManager) normalizeConfig(cfg *config.JobConfig) *config.JobConfig {
 
 func (m *JobManager) newManagedJob(cfg *config.JobConfig) *Job {
 	job := NewJob(cfg, m.reg)
+	job.connectionRecovery = m.connectionRecoveryEnabled(cfg)
 	m.attachStatusListener(job)
 	return job
 }
@@ -742,7 +757,7 @@ func shouldReleaseMaintenanceOwnership(mode config.JobMode, status JobStatus, de
 	if normalizeMode(mode) == config.JobModeSnapshotOnly {
 		return status == JobStatusDone
 	}
-	return status == JobStatusStopped || status == JobStatusFailed
+	return status == JobStatusStopped || status == JobStatusFailed || status == JobStatusBlocked
 }
 
 func (m *JobManager) applyMaintenanceOwnershipStatus(job *Job, status JobStatus, deleted bool) {
@@ -806,6 +821,14 @@ func (m *JobManager) deferMaintenanceOwnershipStatus(job *Job, status JobStatus)
 
 func (m *JobManager) attachStatusListener(job *Job) {
 	job.setStatusListener(func(status JobStatus) {
+		if status == JobStatusRecovering {
+			m.queueConnectionRecovery(job)
+			if err := m.saveManagedJobRecordIfCurrent(context.Background(), job, status, meta.DesiredStateRunning, status); err != nil && !errors.Is(err, ErrJobWorkerLeaseLost) {
+				log.Printf("[job-manager] recovery status persistence deferred job=%s: %v", job.Config.ID, err)
+			}
+			return
+		}
+
 		if status == JobStatusFailed && m.failureNotifier != nil && !m.failureNotificationDeferred(job.Config.ID) {
 			// Persist the outbox record as part of handling the FAILED transition,
 			// before asynchronous delivery begins.
@@ -903,7 +926,7 @@ func (m *JobManager) Shutdown(ctx context.Context) error {
 			}
 		}
 		switch job.GetStatus() {
-		case JobStatusCreated, JobStatusQueued, JobStatusPending, JobStatusRunning, JobStatusPausing:
+		case JobStatusCreated, JobStatusQueued, JobStatusPending, JobStatusRunning, JobStatusPausing, JobStatusRecovering:
 			m.restartResumeJobs[id] = struct{}{}
 			jobs = append(jobs, job)
 		}
@@ -1373,10 +1396,17 @@ func (m *JobManager) restoreJobSnapshot(job *Job, record meta.PersistedJob, resu
 	if record.Config != nil {
 		job.displayConfig = record.Config
 	}
+	job.recoveryAttempts = record.RecoveryAttempts
 	job.Created = created
 	job.Updated = updated
 	job.status = status
 	job.progress = progress
+	if status == JobStatusRecovering && job.progress != nil {
+		job.progress.RecoveryAttempts = record.RecoveryAttempts
+		if !record.RecoveryNextAt.IsZero() {
+			job.progress.RecoveryNextAttemptAt = record.RecoveryNextAt.UTC().Format(time.RFC3339)
+		}
+	}
 	job.errors = make([]JobError, len(record.Errors))
 	for i, persistedErr := range record.Errors {
 		job.errors[i] = JobError{
@@ -1572,7 +1602,7 @@ func (m *JobManager) deletePersistedJobForJob(ctx context.Context, job *Job, id 
 
 func desiredStateForStatus(status JobStatus) meta.DesiredState {
 	switch status {
-	case JobStatusCreated, JobStatusQueued, JobStatusPending, JobStatusRunning, JobStatusPausing:
+	case JobStatusCreated, JobStatusQueued, JobStatusPending, JobStatusRunning, JobStatusPausing, JobStatusRecovering:
 		return meta.DesiredStateRunning
 	default:
 		return meta.DesiredStateStopped
@@ -1581,7 +1611,7 @@ func desiredStateForStatus(status JobStatus) meta.DesiredState {
 
 func parsePersistedStatus(raw string) JobStatus {
 	switch JobStatus(strings.ToUpper(strings.TrimSpace(raw))) {
-	case JobStatusCreated, JobStatusQueued, JobStatusPending, JobStatusRunning, JobStatusPausing, JobStatusPaused, JobStatusFailed, JobStatusStopped, JobStatusStopping, JobStatusDone:
+	case JobStatusCreated, JobStatusQueued, JobStatusPending, JobStatusRunning, JobStatusPausing, JobStatusPaused, JobStatusFailed, JobStatusStopped, JobStatusStopping, JobStatusDone, JobStatusRecovering, JobStatusBlocked:
 		return JobStatus(strings.ToUpper(strings.TrimSpace(raw)))
 	default:
 		return JobStatusCreated
@@ -1808,6 +1838,16 @@ func (m *JobManager) renewWorkerJobLeases(ctx context.Context, store meta.JobWor
 				job.setStatusListener(nil)
 				job.setProgressListener(nil)
 				job.requestStop()
+				if job.connectionRecovery {
+					m.attachStatusListener(job)
+					job.mu.Lock()
+					job.stopRequested = false
+					job.mu.Unlock()
+					job.failRun("worker ownership", meta.ErrWorkerOwnershipLost)
+				}
+			}
+			if job.GetStatus() == JobStatusRecovering {
+				return nil
 			}
 			m.releaseWorkerLeaseAfterDrainContext(attemptCtx, job.Config.ID, job.SubmissionID(), false)
 		}
@@ -1842,8 +1882,23 @@ func (m *JobManager) renewWorkerJobLeases(ctx context.Context, store meta.JobWor
 }
 
 func (m *JobManager) claimAndStartWorkerJobs(ctx context.Context, store meta.JobWorkerStore) error {
+	m.reconcileConnectionRecoveries(ctx)
 	role := m.durableWorkerRole()
-	records, err := store.ClaimJobs(ctx, role, m.workerID, defaultWorkerClaimLimit, m.workerLeaseDuration)
+	var records []meta.PersistedJob
+	var err error
+	if excluding, ok := store.(meta.ExcludingJobWorkerStore); ok {
+		m.mu.RLock()
+		excluded := []string{}
+		for id, job := range m.jobs {
+			if job.runActive() || m.jobRecoveries[id] != nil {
+				excluded = append(excluded, id)
+			}
+		}
+		m.mu.RUnlock()
+		records, err = excluding.ClaimJobsExcluding(ctx, role, m.workerID, defaultWorkerClaimLimit, m.workerLeaseDuration, excluded)
+	} else {
+		records, err = store.ClaimJobs(ctx, role, m.workerID, defaultWorkerClaimLimit, m.workerLeaseDuration)
+	}
 	if err != nil {
 		return err
 	}
@@ -1920,6 +1975,11 @@ func (m *JobManager) startClaimedWorkerJob(record meta.PersistedJob) error {
 		return nil
 	}
 	m.restoreJobSnapshot(job, record, true)
+	if job.connectionRecovery && (record.LastStatus == string(JobStatusRecovering) || record.LastStatus == string(JobStatusRunning) || record.LastStatus == string(JobStatusPending)) {
+		if err := m.prepareConnectionRecovery(job); err != nil {
+			return err
+		}
+	}
 	sinkType, _ := job.pickSink()
 	job.mu.Lock()
 	job.runtimeFence = nil
@@ -2323,7 +2383,7 @@ func (m *JobManager) removeSnapshotQueueLocked(id string) {
 
 func snapshotStatusReleasesSlot(status JobStatus) bool {
 	switch status {
-	case JobStatusPaused, JobStatusFailed, JobStatusStopped, JobStatusDone:
+	case JobStatusPaused, JobStatusFailed, JobStatusStopped, JobStatusDone, JobStatusBlocked:
 		return true
 	default:
 		return false

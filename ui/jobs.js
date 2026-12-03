@@ -19,7 +19,7 @@ import {
   tableDateCell,
 } from './core/api.js';
 
-export const ACTIVE = new Set(['RUNNING', 'PAUSING', 'PENDING', 'QUEUED', 'STOPPING']);
+export const ACTIVE = new Set(['RUNNING', 'PAUSING', 'PENDING', 'QUEUED', 'STOPPING', 'RECOVERING']);
 const RESUMABLE = new Set(['STOPPED', 'PAUSED']);
 
 let latestDorisArchiveJobs = [];
@@ -61,10 +61,10 @@ export function isBulkBusy() {
 function actionButtons(job) {
   const errorCount = Number(job.error_count || 0);
   const isActive = ACTIVE.has(job.status);
-  const showErr = !isActive && (job.status === 'FAILED' || errorCount > 0);
-  const canPause = job.status === 'RUNNING';
+  const showErr = !isActive && (job.status === 'BLOCKED' || job.status === 'FAILED' || errorCount > 0);
+  const canPause = job.status === 'RUNNING' || job.status === 'RECOVERING';
   const canCancel = isActive;
-  const canResubmit = job.status === 'FAILED' || job.status === 'STOPPED' || job.status === 'PAUSED';
+  const canResubmit = job.status === 'BLOCKED' || job.status === 'FAILED' || job.status === 'STOPPED' || job.status === 'PAUSED';
   const idAttr = escapeHtml(job.id ?? '');
 
   const item = (action, label, tone = '') => `<button type="button" role="menuitem" tabindex="-1" class="job-menu-item ${tone}" data-job-action="${action}" data-job-id="${idAttr}"${action === 'rename' ? ` data-job-name="${escapeHtml(job.name || '')}"` : ''}>${label}</button>`;

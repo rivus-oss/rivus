@@ -16,7 +16,12 @@ import (
 	"github.com/google/uuid"
 )
 
-const fenceIntegrationDSN = "root:recovery-test-only@tcp(127.0.0.1:49317)/recovery_meta?parseTime=true&timeout=5s"
+var fenceIntegrationDSN = func() string {
+	if dsn := os.Getenv("RIVUS_FENCE_TEST_DSN"); dsn != "" {
+		return dsn
+	}
+	return "root:recovery-test-only@tcp(127.0.0.1:49317)/recovery_meta?parseTime=true&timeout=5s"
+}()
 
 func realFenceFixture(t *testing.T) (*sql.DB, *MySQLOffsetStore, *FencedOffsetStore, string) {
 	t.Helper()
