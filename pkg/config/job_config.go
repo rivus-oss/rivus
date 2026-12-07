@@ -83,11 +83,12 @@ type MySQLTableConfig struct {
 }
 
 type MySQLSnapshotCutoffConfig struct {
-	Column              string  `yaml:"column" json:"column"`
-	MinMonthRows        int64   `yaml:"min_month_rows" json:"min_month_rows"`
-	MinGrowthRatio      float64 `yaml:"min_growth_ratio" json:"min_growth_ratio"`
-	LookbackMonths      int     `yaml:"lookback_months" json:"lookback_months"`
-	QueryTimeoutSeconds int     `yaml:"query_timeout_seconds" json:"query_timeout_seconds"`
+	ArchiveTables       []string `yaml:"archive_tables,omitempty" json:"archive_tables,omitempty"`
+	Column              string   `yaml:"column" json:"column"`
+	MinMonthRows        int64    `yaml:"min_month_rows" json:"min_month_rows"`
+	MinGrowthRatio      float64  `yaml:"min_growth_ratio" json:"min_growth_ratio"`
+	LookbackMonths      int      `yaml:"lookback_months" json:"lookback_months"`
+	QueryTimeoutSeconds int      `yaml:"query_timeout_seconds" json:"query_timeout_seconds"`
 }
 
 type MySQLSnapshotExtraColumnConfig struct {

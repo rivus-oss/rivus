@@ -62,7 +62,7 @@ func CleanupOrphanFilesForJobConfig(ctx context.Context, jobID string, jobCfg *c
 	}
 	// This catalog/file cleanup path never runs a source snapshot or sink Run.
 	// It needs no source predicate to inspect orphan files.
-	if iceCfg.SnapshotWriteMode == config.IcebergSnapshotAutoCutoffWriteMode {
+	if iceCfg.SnapshotWriteMode == config.IcebergSnapshotAutoCutoffWriteMode || iceCfg.SnapshotWriteMode == config.IcebergSnapshotArchiveCutoffWriteMode {
 		iceCfg.SnapshotWriteMode = snapshotWriteModeAuto
 	}
 	// Orphan cleanup does not evolve schemas and has no source discovery phase.

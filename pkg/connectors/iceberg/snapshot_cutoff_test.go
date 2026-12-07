@@ -36,3 +36,19 @@ func TestSnapshotCutoffModeRequiresResolvedSourceScope(t *testing.T) {
 		t.Fatalf("serialized config supplied runtime-only proof: %+v err=%v", decoded, err)
 	}
 }
+
+func TestArchiveCutoffFactoryAcceptsResolvedFullSnapshots(t *testing.T) {
+	cfg := config.IcebergConfig{
+		SnapshotWriteMode:             config.IcebergSnapshotArchiveCutoffWriteMode,
+		SnapshotReplaceDeleteExecutor: "trino",
+		SnapshotTruncateTables:        []string{"app.orders"},
+	}
+	if _, err := rebuildSnapshotConfig(connector.JobContext{}, cfg); err == nil {
+		t.Fatal("unresolved archive mode was accepted")
+	}
+	cfg.SnapshotCutoffResolved = true
+	sink, err := rebuildSnapshotConfig(connector.JobContext{}, cfg)
+	if err != nil || sink.SnapshotWriteMode != snapshotWriteModeAuto || len(sink.SnapshotReplaceFilters) != 0 {
+		t.Fatalf("archive mode should allow an empty resolved filter set: %+v, %v", sink, err)
+	}
+}

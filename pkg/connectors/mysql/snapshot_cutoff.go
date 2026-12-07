@@ -25,6 +25,8 @@ type snapshotMonthCount struct {
 }
 
 type snapshotCutoffResult struct {
+	FullSnapshot      bool   `json:"full_snapshot,omitempty"`
+	ArchiveLastDate   string `json:"archive_last_date,omitempty"`
 	Column            string `json:"column"`
 	Value             string `json:"value"`
 	ExcludedRows      int64  `json:"excluded_rows"`
@@ -33,10 +35,11 @@ type snapshotCutoffResult struct {
 }
 
 type snapshotCutoffPlan struct {
-	Version        int                             `json:"version"`
-	ConfigHash     string                          `json:"config_hash"`
-	ReferenceMonth string                          `json:"reference_month"`
-	Tables         map[string]snapshotCutoffResult `json:"tables"`
+	Version            int                             `json:"version"`
+	ConfigHash         string                          `json:"config_hash"`
+	ArchiveCheckedDate string                          `json:"archive_checked_date,omitempty"`
+	ReferenceMonth     string                          `json:"reference_month"`
+	Tables             map[string]snapshotCutoffResult `json:"tables"`
 }
 
 // A completed, sufficiently populated last month anchors the search. Walk back
@@ -121,6 +124,7 @@ func (s *Source) cutoffCounts(ctx context.Context, table connector.TableRef, cfg
 func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobContext) (any, error) {
 	selected := make(map[string]config.MySQLSnapshotCutoffConfig)
 	refs := make(map[string]connector.TableRef)
+	hasArchives := false
 	for _, table := range s.tableRefs() {
 		cfg, _ := s.tableConfigForTable(table.Schema, table.Table)
 		if cfg.SnapshotCutoff == nil {
@@ -131,6 +135,7 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 		}
 		key := strings.ToLower(table.Schema + "." + table.Table)
 		selected[key] = config.NormalizeMySQLSnapshotCutoff(*cfg.SnapshotCutoff)
+		hasArchives = hasArchives || len(selected[key].ArchiveTables) != 0
 		refs[key] = table
 	}
 	if len(selected) == 0 {
@@ -148,13 +153,22 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 		return nil, err
 	}
 	mode := strings.ToLower(strings.TrimSpace(sink.SnapshotWriteMode))
-	if mode != config.IcebergSnapshotAutoCutoffWriteMode && mode != config.IcebergRebuildScopedWriteMode && mode != config.IcebergRebuildScopedNativeWriteMode {
+	archiveMode := mode == config.IcebergSnapshotArchiveCutoffWriteMode
+	if hasArchives != archiveMode {
+		return nil, fmt.Errorf("snapshot_cutoff.archive_tables and snapshot_write_mode %s must be configured together", config.IcebergSnapshotArchiveCutoffWriteMode)
+	}
+	if !archiveMode && mode != config.IcebergSnapshotAutoCutoffWriteMode && mode != config.IcebergRebuildScopedWriteMode && mode != config.IcebergRebuildScopedNativeWriteMode {
 		return nil, fmt.Errorf("snapshot_cutoff requires snapshot_write_mode %s so older workers reject unsupported automatic scopes", config.IcebergSnapshotAutoCutoffWriteMode)
 	}
 	if !strings.EqualFold(strings.TrimSpace(sink.SnapshotReplaceDeleteExecutor), "trino") || strings.TrimSpace(sink.TrinoDelete.URI) == "" {
 		return nil, fmt.Errorf("snapshot_cutoff requires the Trino replacement executor and trino_delete.uri")
 	}
-	for key := range selected {
+	for key, cutoff := range selected {
+		if len(cutoff.ArchiveTables) > 0 {
+			if err := config.ValidateSnapshotFullReset(sink, key); err != nil {
+				return nil, err
+			}
+		}
 		for pattern := range sink.SnapshotReplaceFilters {
 			if mysqlTableConfigPatternMatches(pattern, key, refs[key].Table) {
 				return nil, fmt.Errorf("snapshot_cutoff for %s generates both filters; remove its manual snapshot_replace_filters entry %s", key, pattern)
@@ -180,6 +194,10 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 	hash := sha256.Sum256(inputs)
 	hashString := hex.EncodeToString(hash[:])
 	key := s.checkpointKey()
+	version := 1
+	if archiveMode {
+		version = 2
+	}
 	payload, err := store.GetSnapshotScopePlan(ctx, key, jctx.SubmissionID)
 	if err != nil {
 		return nil, fmt.Errorf("load snapshot cutoff: %w", err)
@@ -191,16 +209,28 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 		if err := s.checkNewSnapshotScope(ctx); err != nil {
 			return nil, err
 		}
-		plan := snapshotCutoffPlan{Version: 1, ConfigHash: hashString, Tables: make(map[string]snapshotCutoffResult)}
+		plan := snapshotCutoffPlan{Version: version, ConfigHash: hashString, Tables: make(map[string]snapshotCutoffResult)}
 		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := s.db.QueryRowContext(queryCtx, `SELECT DATE_FORMAT(CURRENT_DATE(), '%Y-%m-01')`).Scan(&plan.ReferenceMonth)
+		if archiveMode {
+			err = s.db.QueryRowContext(queryCtx, "SELECT DATE_FORMAT(CURRENT_DATE(), '%Y-%m-%d')").Scan(&plan.ArchiveCheckedDate)
+		} else {
+			err = s.db.QueryRowContext(queryCtx, `SELECT DATE_FORMAT(CURRENT_DATE(), '%Y-%m-01')`).Scan(&plan.ReferenceMonth)
+		}
 		cancel()
 		if err != nil {
-			return nil, fmt.Errorf("read MySQL reference month: %w", err)
+			return nil, fmt.Errorf("read MySQL reference date: %w", err)
 		}
-		reference, err := time.Parse("2006-01-02", plan.ReferenceMonth)
+		var today time.Time
+		if archiveMode {
+			today, err = time.Parse(cutoffDateFormat, plan.ArchiveCheckedDate)
+			if err != nil || today.Year() < 1 {
+				return nil, fmt.Errorf("invalid MySQL reference date")
+			}
+			plan.ReferenceMonth = time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC).Format(cutoffDateFormat)
+		}
+		reference, err := time.Parse(cutoffDateFormat, plan.ReferenceMonth)
 		if err != nil {
-			return nil, fmt.Errorf("invalid MySQL reference month: %w", err)
+			return nil, err
 		}
 		keys := make([]string, 0, len(selected))
 		for key := range selected {
@@ -209,11 +239,18 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 		sort.Strings(keys)
 		for _, key := range keys {
 			s.reportProgress(connector.ProgressInfo{Phase: "preflight", Summary: "Detecting snapshot cutoff", Detail: key, CurrentTable: key})
-			counts, err := s.cutoffCounts(ctx, refs[key], selected[key], reference)
-			if err != nil {
-				return nil, fmt.Errorf("snapshot cutoff %s: %w", key, err)
+			cfg := selected[key]
+			var result snapshotCutoffResult
+			var err error
+			if len(cfg.ArchiveTables) > 0 {
+				result, err = s.inspectArchiveCutoff(ctx, refs[key], cfg, today)
+			} else {
+				var counts []snapshotMonthCount
+				counts, err = s.cutoffCounts(ctx, refs[key], cfg, reference)
+				if err == nil {
+					result, err = detectSnapshotCutoff(reference, counts, cfg)
+				}
 			}
-			result, err := detectSnapshotCutoff(reference, counts, selected[key])
 			if err != nil {
 				return nil, fmt.Errorf("snapshot cutoff %s: %w", key, err)
 			}
@@ -236,19 +273,38 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 	if err := json.Unmarshal([]byte(payload), &plan); err != nil {
 		return nil, fmt.Errorf("decode saved snapshot cutoff: %w", err)
 	}
-	if plan.Version != 1 || plan.ConfigHash != hashString || len(plan.Tables) != len(selected) {
+	if plan.Version != version || plan.ConfigHash != hashString || len(plan.Tables) != len(selected) {
 		return nil, fmt.Errorf("saved snapshot cutoff does not match this configuration; start a new snapshot submission")
 	}
 	reference, err := time.Parse("2006-01-02", plan.ReferenceMonth)
 	if err != nil || reference.Year() < 1 || reference.Day() != 1 {
 		return nil, fmt.Errorf("invalid saved snapshot cutoff reference month")
 	}
+	var archiveChecked time.Time
+	if archiveMode {
+		archiveChecked, err = time.Parse(cutoffDateFormat, plan.ArchiveCheckedDate)
+		if err != nil || archiveChecked.Year() < 1 || archiveChecked.Format("2006-01")+"-01" != plan.ReferenceMonth {
+			return nil, fmt.Errorf("invalid saved archive inspection date")
+		}
+	}
 	// Validate the complete plan before mutating either runtime configuration.
 	for key, cfg := range selected {
 		result, ok := plan.Tables[key]
-		date, err := time.Parse("2006-01-02", result.Value)
+		if !ok || result.Column != cfg.Column || result.ExcludedRows < 0 {
+			return nil, fmt.Errorf("invalid saved snapshot cutoff for %s", key)
+		}
+		if len(cfg.ArchiveTables) > 0 {
+			if result.FullSnapshot && result.Value == "" && result.ArchiveLastDate == "" && result.ExcludedRows == 0 {
+				continue
+			}
+			if cutoff, err := archiveCutoffDate(result.ArchiveLastDate, archiveChecked); err == nil && !result.FullSnapshot && result.Value == cutoff {
+				continue
+			}
+			return nil, fmt.Errorf("invalid saved archive cutoff for %s", key)
+		}
+		date, err := time.Parse(cutoffDateFormat, result.Value)
 		validCounts := result.BoundaryMonthRows >= cfg.MinMonthRows && result.PreviousMonthRows >= 0 && result.PreviousMonthRows < cfg.MinMonthRows && (result.PreviousMonthRows == 0 || float64(result.BoundaryMonthRows)/float64(result.PreviousMonthRows) >= cfg.MinGrowthRatio)
-		if !ok || result.Column != cfg.Column || err != nil || date.Year() < 1 || date.Day() != 1 || !date.Before(reference) || date.Before(reference.AddDate(0, -cfg.LookbackMonths, 0)) || result.ExcludedRows < 0 || !validCounts {
+		if result.FullSnapshot || result.ArchiveLastDate != "" || err != nil || date.Year() < 1 || date.Day() != 1 || !date.Before(reference) || date.Before(reference.AddDate(0, -cfg.LookbackMonths, 0)) || !validCounts {
 			return nil, fmt.Errorf("invalid saved snapshot cutoff for %s", key)
 		}
 	}
@@ -266,8 +322,14 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 	for key, result := range plan.Tables {
 		ref := refs[key]
 		cfg, _ := s.tableConfigForTable(ref.Schema, ref.Table)
-		cfg.Filter = fmt.Sprintf("`%s` >= '%s'", result.Column, result.Value)
 		cfg.SnapshotCutoff = nil
+		if result.FullSnapshot {
+			sourceConfigs[key] = cfg
+			log.Printf("[mysql][job %s] snapshot_cutoff table=%s full snapshot after checking empty archives submission=%s", s.jobID, key, jctx.SubmissionID)
+			s.reportProgress(connector.ProgressInfo{Phase: "preflight", Summary: "Full snapshot selected", Detail: key + " | archive tables empty", CurrentTable: key})
+			continue
+		}
+		cfg.Filter = fmt.Sprintf("`%s` >= '%s'", result.Column, result.Value)
 		sourceConfigs[key] = cfg
 		filters[key] = config.IcebergSnapshotReplaceFilterConfig{Column: strings.ToLower(result.Column), Op: ">=", Value: result.Value}
 		log.Printf("[mysql][job %s] snapshot_cutoff table=%s column=%s cutoff=%s excluded_rows=%d boundary_month_rows=%d previous_month_rows=%d submission=%s", s.jobID, key, result.Column, result.Value, result.ExcludedRows, result.BoundaryMonthRows, result.PreviousMonthRows, jctx.SubmissionID)

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -41,7 +42,7 @@ func TestSnapshotCutoffConfigDefaultsAndValidation(t *testing.T) {
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if got := decoded.TableConfigs["app.*"].SnapshotCutoff; got == nil || *got != *cutoff {
+	if got := decoded.TableConfigs["app.*"].SnapshotCutoff; !reflect.DeepEqual(got, cutoff) {
 		t.Fatalf("JSON did not preserve count rule: %+v", got)
 	}
 }
@@ -65,6 +66,42 @@ func TestSnapshotCutoffRebuildAdmissionRequiresGeneratedScope(t *testing.T) {
 			err := ValidateIcebergSnapshotRebuild(cfg)
 			if (err == nil) != (fault == "none") {
 				t.Fatalf("admission err=%v", err)
+			}
+		})
+	}
+}
+
+func TestArchiveCutoffAdmissionRequiresVersionedScopeAndFullResetCoverage(t *testing.T) {
+	for _, test := range []struct {
+		name, mode string
+		archives   []string
+		truncate   []string
+		exclude    []string
+		valid      bool
+	}{
+		{"archive", IcebergSnapshotArchiveCutoffWriteMode, []string{"orders_backup"}, []string{"app.orders"}, nil, true},
+		{"old worker mode", IcebergSnapshotAutoCutoffWriteMode, []string{"orders_backup"}, []string{"app.orders"}, nil, false},
+		{"wrong schema", IcebergSnapshotArchiveCutoffWriteMode, []string{"other.orders_backup"}, []string{"app.orders"}, nil, false},
+		{"live table", IcebergSnapshotArchiveCutoffWriteMode, []string{"orders"}, []string{"app.orders"}, nil, false},
+		{"no reset", IcebergSnapshotArchiveCutoffWriteMode, []string{"orders_backup"}, nil, nil, false},
+		{"excluded from reset", IcebergSnapshotArchiveCutoffWriteMode, []string{"orders_backup"}, []string{"app.orders"}, []string{"app.orders"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := &JobConfig{
+				Source: &ConnectorSpec{Type: "mysql", Config: map[string]any{
+					"tables": []string{"app.orders"},
+					"table_configs": map[string]MySQLTableConfig{"app.orders": {
+						SnapshotCutoff: &MySQLSnapshotCutoffConfig{Column: "created_at", ArchiveTables: test.archives},
+					}},
+				}},
+				Sink: &ConnectorSpec{Type: "iceberg_native", Config: map[string]any{
+					"snapshot_write_mode": test.mode, "snapshot_replace_delete_executor": "trino",
+					"trino_delete": map[string]any{"uri": "http://fixture"}, "snapshot_truncate_tables": test.truncate,
+					"snapshot_truncate_exclude_tables": test.exclude,
+				}},
+			}
+			if err := ValidateIcebergSnapshotRebuild(cfg); (err == nil) != test.valid {
+				t.Fatalf("expected validity %v, got %v", test.valid, err)
 			}
 		})
 	}
