@@ -16,6 +16,22 @@ const IcebergRebuildScopedWriteMode = "rebuild-scoped-trino-v1"
 // durable Trino receipts; snapshot data is written as guarded native batches.
 const IcebergRebuildScopedNativeWriteMode = "rebuild-scoped-native-v2"
 
+// ValidateSnapshotFullReset requires an explicit replacement scope for a live
+// table whose archive has no rows. Keep its checks identical to rebuild admission.
+func ValidateSnapshotFullReset(sink IcebergConfig, selection string) error {
+	for _, exclude := range sink.SnapshotTruncateExcludeTables {
+		if rebuildPatternMatches(exclude, selection) {
+			return fmt.Errorf("scoped rebuild cannot fully reset excluded source %s", selection)
+		}
+	}
+	for _, pattern := range sink.SnapshotTruncateTables {
+		if pattern == selection || (sink.SnapshotTruncateAllowPatterns && rebuildPatternMatches(pattern, selection)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("scoped rebuild requires configured reset for unfiltered table %s", selection)
+}
+
 func IcebergSnapshotRebuildUsesTrino(cfg *JobConfig) bool {
 	if cfg == nil || cfg.Sink == nil {
 		return false
@@ -127,11 +143,11 @@ func validateScopedIcebergRebuild(cfg *JobConfig) error {
 		return fmt.Errorf("scoped Trino rebuild requires coordinator configuration and matching replacement filters")
 	}
 	mode := strings.ToLower(strings.TrimSpace(sink.SnapshotWriteMode))
-	if mode != "auto" && mode != IcebergSnapshotAutoCutoffWriteMode && mode != IcebergRebuildScopedWriteMode && mode != IcebergRebuildScopedNativeWriteMode {
+	if mode != "auto" && mode != IcebergSnapshotAutoCutoffWriteMode && mode != IcebergSnapshotArchiveCutoffWriteMode && mode != IcebergRebuildScopedWriteMode && mode != IcebergRebuildScopedNativeWriteMode {
 		return fmt.Errorf("scoped Trino rebuild requires auto snapshot mode")
 	}
-	if mode == IcebergSnapshotAutoCutoffWriteMode && !hasAutomaticCutoff {
-		return fmt.Errorf("%s requires source snapshot_cutoff settings", IcebergSnapshotAutoCutoffWriteMode)
+	if (mode == IcebergSnapshotAutoCutoffWriteMode || mode == IcebergSnapshotArchiveCutoffWriteMode) && !hasAutomaticCutoff {
+		return fmt.Errorf("%s requires source snapshot_cutoff settings", mode)
 	}
 	selections := append([]string(nil), source.Tables...)
 	if source.Database != "" && source.Table != "" {
@@ -145,6 +161,7 @@ func validateScopedIcebergRebuild(cfg *JobConfig) error {
 	if len(selections) == 0 {
 		return fmt.Errorf("scoped rebuild requires explicit source selection")
 	}
+	hasArchiveCutoff := false
 	for _, selection := range selections {
 		selection = strings.ToLower(strings.TrimSpace(selection))
 		parts := strings.Split(selection, ".")
@@ -160,6 +177,20 @@ func validateScopedIcebergRebuild(cfg *JobConfig) error {
 			if filter != nil {
 				return fmt.Errorf("scoped rebuild %s: snapshot_cutoff generates its replacement filter; remove the manual replacement filter", selection)
 			}
+			if len(sourceCfg.SnapshotCutoff.ArchiveTables) != 0 {
+				hasArchiveCutoff = true
+				if mode != IcebergSnapshotArchiveCutoffWriteMode {
+					return fmt.Errorf("scoped rebuild %s: archive_tables requires snapshot_write_mode %s", selection, IcebergSnapshotArchiveCutoffWriteMode)
+				}
+				if err := ValidateSnapshotFullReset(sink, selection); err != nil {
+					return err
+				}
+				for _, archive := range sourceCfg.SnapshotCutoff.ArchiveTables {
+					if strings.EqualFold(archive, parts[1]) {
+						return fmt.Errorf("scoped rebuild %s: the live table cannot also be an archive", selection)
+					}
+				}
+			}
 			// The runtime resolver freezes and validates both generated predicates
 			// before sink construction and before the first destructive reset.
 			continue
@@ -172,21 +203,13 @@ func validateScopedIcebergRebuild(cfg *JobConfig) error {
 			return fmt.Errorf("scoped rebuild %s: %w", selection, err)
 		}
 		if filter == nil {
-			for _, exclude := range sink.SnapshotTruncateExcludeTables {
-				if rebuildPatternMatches(exclude, selection) {
-					return fmt.Errorf("scoped rebuild cannot fully reset excluded source %s", selection)
-				}
-			}
-			covered := false
-			for _, pattern := range sink.SnapshotTruncateTables {
-				if pattern == selection || (sink.SnapshotTruncateAllowPatterns && rebuildPatternMatches(pattern, selection)) {
-					covered = true
-				}
-			}
-			if !covered {
-				return fmt.Errorf("scoped rebuild requires configured reset for unfiltered table %s", selection)
+			if err := ValidateSnapshotFullReset(sink, selection); err != nil {
+				return err
 			}
 		}
+	}
+	if mode == IcebergSnapshotArchiveCutoffWriteMode && !hasArchiveCutoff {
+		return fmt.Errorf("%s requires archive_tables on at least one selected table", mode)
 	}
 	return nil
 }

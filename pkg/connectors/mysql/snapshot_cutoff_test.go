@@ -81,7 +81,13 @@ func (s *cutoffTestStore) CheckJobStateCleanup(context.Context, string) error {
 	return nil
 }
 
+type archiveCutoffFixture struct {
+	populated bool
+	lastDate  driver.Value
+}
+
 type cutoffSQL struct {
+	archives  map[string]archiveCutoffFixture
 	reference string
 	counts    map[string][]snapshotMonthCount
 	queries   int
@@ -104,6 +110,18 @@ type cutoffConn struct{ state *cutoffSQL }
 func (cutoffConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected Prepare") }
 func (cutoffConn) Close() error                        { return nil }
 func (cutoffConn) Begin() (driver.Tx, error)           { return nil, errors.New("source must only SELECT") }
+func (c cutoffConn) BeginTx(_ context.Context, options driver.TxOptions) (driver.Tx, error) {
+	if c.state.archives == nil || !options.ReadOnly || options.Isolation != driver.IsolationLevel(sql.LevelRepeatableRead) {
+		return nil, errors.New("expected repeatable-read archive inspection")
+	}
+	return cutoffReadTx{}, nil
+}
+
+type cutoffReadTx struct{}
+
+func (cutoffReadTx) Commit() error   { return nil }
+func (cutoffReadTx) Rollback() error { return nil }
+
 func (c cutoffConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.state.queries++
 	if c.state.err != nil {
@@ -121,6 +139,26 @@ func (c cutoffConn) QueryContext(ctx context.Context, query string, args []drive
 			dataType = "datetime"
 		}
 		return &cutoffRows{columns: []string{"type"}, values: [][]driver.Value{{dataType}}}, nil
+	}
+	if c.state.archives != nil {
+		if strings.Contains(query, "information_schema.KEY_COLUMN_USAGE") {
+			return &cutoffRows{columns: []string{"pk"}, values: [][]driver.Value{{"id"}}}, nil
+		}
+		for name, archive := range c.state.archives {
+			if strings.Contains(query, "FROM `app`.`"+name+"`") {
+				if strings.HasPrefix(query, "SELECT EXISTS") {
+					return &cutoffRows{columns: []string{"exists"}, values: [][]driver.Value{{archive.populated}}}, nil
+				}
+				if !strings.Contains(query, "live.`id` = archived.`id`") || !strings.Contains(query, "live.`CreatedAt` = archived.`CreatedAt`") {
+					return nil, fmt.Errorf("archive overlap must match both key and date")
+				}
+				return &cutoffRows{columns: []string{"date"}, values: [][]driver.Value{{archive.lastDate}}}, nil
+			}
+		}
+		if strings.Contains(query, "COUNT(*)") && strings.Contains(query, "WHERE `CreatedAt` < ?") && len(args) == 1 {
+			return &cutoffRows{columns: []string{"count"}, values: [][]driver.Value{{int64(2)}}}, nil
+		}
+		return nil, fmt.Errorf("unexpected archive query: %s", query)
 	}
 	for table, counts := range c.state.counts {
 		if strings.Contains(query, "FROM `app`.`"+table+"`") {

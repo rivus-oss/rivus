@@ -22,7 +22,9 @@ func Register(reg *connector.Registry) {
 		if err != nil {
 			return nil, err
 		}
-		native := icfg.SnapshotWriteMode == config.IcebergRebuildScopedNativeWriteMode
+		scopedBound := jctx.SubmissionID != "" && jctx.Metadata[config.IcebergRebuildScopedKey] == jctx.SubmissionID
+		native := icfg.SnapshotWriteMode == config.IcebergRebuildScopedNativeWriteMode ||
+			(icfg.SnapshotWriteMode == config.IcebergSnapshotArchiveCutoffWriteMode && scopedBound)
 		icfg, err = rebuildSnapshotConfig(jctx, icfg)
 		if err != nil {
 			return nil, err
@@ -51,14 +53,23 @@ func Register(reg *connector.Registry) {
 }
 
 func rebuildSnapshotConfig(jctx connector.JobContext, cfg config.IcebergConfig) (config.IcebergConfig, error) {
-	if cfg.SnapshotWriteMode == config.IcebergSnapshotAutoCutoffWriteMode {
+	scopedBound := jctx.SubmissionID != "" && jctx.Metadata[config.IcebergRebuildScopedKey] == jctx.SubmissionID
+	switch cfg.SnapshotWriteMode {
+	case config.IcebergSnapshotAutoCutoffWriteMode:
 		if !cfg.SnapshotCutoffResolved || len(cfg.SnapshotReplaceFilters) == 0 || cfg.SnapshotReplaceDeleteExecutor != "trino" {
 			return cfg, fmt.Errorf("%s requires source-resolved durable snapshot cutoffs", config.IcebergSnapshotAutoCutoffWriteMode)
 		}
 		cfg.SnapshotWriteMode = snapshotWriteModeAuto
+	case config.IcebergSnapshotArchiveCutoffWriteMode:
+		if !cfg.SnapshotCutoffResolved || cfg.SnapshotReplaceDeleteExecutor != "trino" {
+			return cfg, fmt.Errorf("%s requires a source-resolved durable snapshot plan", config.IcebergSnapshotArchiveCutoffWriteMode)
+		}
+		cfg.SnapshotWriteMode = snapshotWriteModeAuto
+		if scopedBound {
+			cfg.SnapshotWriteMode = config.IcebergRebuildScopedNativeWriteMode
+		}
 	}
 	scoped := cfg.SnapshotWriteMode == config.IcebergRebuildScopedWriteMode || cfg.SnapshotWriteMode == config.IcebergRebuildScopedNativeWriteMode
-	scopedBound := jctx.SubmissionID != "" && jctx.Metadata[config.IcebergRebuildScopedKey] == jctx.SubmissionID
 	if scoped != scopedBound || (scoped && jctx.Metadata[config.IcebergRebuildFullResetKey] != "") {
 		return cfg, fmt.Errorf("scoped rebuild protocol and submission marker must match")
 	}

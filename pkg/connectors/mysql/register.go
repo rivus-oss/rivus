@@ -40,7 +40,7 @@ func snapshotRollingEnabledForSink(sinkType string, sinkConfig any) bool {
 		return false
 	}
 	if typed, ok := sinkConfig.(config.IcebergConfig); ok {
-		if typed.SnapshotWriteMode == config.IcebergRebuildScopedWriteMode || typed.SnapshotWriteMode == config.IcebergRebuildScopedNativeWriteMode {
+		if typed.SnapshotWriteMode == config.IcebergRebuildScopedWriteMode || typed.SnapshotWriteMode == config.IcebergRebuildScopedNativeWriteMode || typed.SnapshotWriteMode == config.IcebergSnapshotArchiveCutoffWriteMode {
 			return false
 		}
 		return typed.SnapshotRollingEnabled == nil || *typed.SnapshotRollingEnabled
@@ -49,7 +49,7 @@ func snapshotRollingEnabledForSink(sinkType string, sinkConfig any) bool {
 	if !ok {
 		return true
 	}
-	if mode, _ := configMap["snapshot_write_mode"].(string); mode == config.IcebergRebuildScopedWriteMode || mode == config.IcebergRebuildScopedNativeWriteMode {
+	if mode, _ := configMap["snapshot_write_mode"].(string); mode == config.IcebergRebuildScopedWriteMode || mode == config.IcebergRebuildScopedNativeWriteMode || mode == config.IcebergSnapshotArchiveCutoffWriteMode {
 		return false
 	}
 	value, exists := configMap["snapshot_rolling_enabled"]
