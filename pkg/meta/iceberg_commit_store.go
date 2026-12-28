@@ -49,7 +49,7 @@ type IcebergCommitReader interface {
 }
 
 func (s *MySQLOffsetStore) GetIcebergCommit(ctx context.Context, key, id string) (*IcebergCommitIntent, error) {
-	intents, err := s.listIcebergCommits(ctx, "state_key = ? AND operation_id = ?", key, id)
+	intents, err := s.listIcebergCommits(ctx, false, "state_key = ? AND operation_id = ?", key, id)
 	if err != nil || len(intents) == 0 {
 		return nil, err
 	}
@@ -117,18 +117,21 @@ func (s *MySQLOffsetStore) DeleteIcebergCommit(ctx context.Context, stateKey, op
 }
 
 func (s *MySQLOffsetStore) ListIcebergCommits(ctx context.Context, stateKey string) ([]IcebergCommitIntent, error) {
-	return s.listIcebergCommits(ctx, "state_key = ?", stateKey)
+	return s.listIcebergCommits(ctx, false, "state_key = ?", stateKey)
 }
 
 func (s *MySQLOffsetStore) ListIcebergCommitsForJob(ctx context.Context, stateKey, jobID string) ([]IcebergCommitIntent, error) {
-	return s.listIcebergCommits(ctx, "state_key = ? OR job_id = ?", stateKey, jobID)
+	return s.listIcebergCommits(ctx, false, "state_key = ? OR job_id = ?", stateKey, jobID)
 }
 
-func (s *MySQLOffsetStore) listIcebergCommits(ctx context.Context, predicate string, args ...any) ([]IcebergCommitIntent, error) {
+func (s *MySQLOffsetStore) listIcebergCommits(ctx context.Context, lock bool, predicate string, args ...any) ([]IcebergCommitIntent, error) {
 	q := `SELECT operation_id, job_id, state_key, batch_id, kind, source_start_file,
 		source_start_pos, source_end_file, source_end_pos, snapshot_table,
 		snapshot_start_offset, snapshot_end_offset, status, source_table, target_namespace, target_table, operation, COALESCE(replay_keys, ''), target_uuid, trino_query_id
 		FROM iceberg_commit_intents WHERE ` + predicate + ` ORDER BY created_at, operation_id`
+	if lock {
+		q += " FOR UPDATE"
+	}
 	rows, err := s.sqlRunner().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

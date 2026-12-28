@@ -3012,7 +3012,7 @@ func (s *Sink) flushSnapshotDeleteAppendOnce(ctx context.Context, state *tableSt
 			return err
 		}
 		var commitErr error
-		updated, commitErr = txn.Commit(ctx)
+		updated, commitErr = commitIcebergTransaction(ctx, state.table, txn)
 		writeCallDuration = time.Since(writeStartedAt)
 		return classifyCatalogCommitError(updated, commitErr)
 	})
@@ -3131,7 +3131,7 @@ func (s *Sink) flushReducedBatchOnce(ctx context.Context, state *tableState, bat
 				return err
 			}
 			var commitErr error
-			updated, commitErr = txn.Commit(ctx)
+			updated, commitErr = commitIcebergTransaction(ctx, state.table, txn)
 			writeCallDuration = time.Since(writeStartedAt)
 			return classifyCatalogCommitError(updated, commitErr)
 		})

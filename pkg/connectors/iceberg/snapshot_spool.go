@@ -556,7 +556,7 @@ func (s *Sink) commitSnapshotSpoolWithDeletes(ctx context.Context, state *tableS
 	// the catalog did not accept the commit.
 	cleanupStaged = false
 	catalogAttempted = true
-	updated, err = txn.Commit(ctx)
+	updated, err = commitIcebergTransaction(ctx, state.table, txn)
 	if updated == nil && errors.Is(err, icetable.ErrCommitFailed) {
 		// A rejected commit cannot reference these data files. Other errors
 		// can have an unknown outcome, so leave their files for orphan cleanup.

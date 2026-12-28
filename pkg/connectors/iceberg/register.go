@@ -13,6 +13,7 @@ import (
 )
 
 func Register(reg *connector.Registry) {
+	reg.RegisterRebuildCommitVerifier("iceberg_native", verifyRebuildCommits)
 	reg.RegisterSink("iceberg_native", func(jctx connector.JobContext, cfg any) (connector.Sink, error) {
 		icfg, err := decodeIcebergConfig(cfg)
 		if err != nil {

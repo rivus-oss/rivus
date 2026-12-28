@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/gerinsp/rivus/pkg/config"
@@ -12,8 +13,28 @@ import (
 
 type JobRebuildResult struct{ ArchiveID, SubmissionID string }
 
+// JobRebuildCommitVerifier confirms every supplied receipt using read-only sink
+// evidence. The registry still checks the exact receipts under its rebuild lock.
+type JobRebuildCommitVerifier func(ctx context.Context, cfg *config.JobConfig, submissionID, stateKey string, intents []IcebergCommitIntent) error
+
 type JobRebuildStore interface {
-	RequestJobRebuild(ctx context.Context, offsets OffsetStore, jobID, submissionID, stateKey string) (JobRebuildResult, error)
+	RequestJobRebuild(ctx context.Context, offsets OffsetStore, jobID, submissionID, stateKey string, verify ...JobRebuildCommitVerifier) (JobRebuildResult, error)
+}
+
+type rebuildCommitVerificationRequired struct {
+	config    *config.JobConfig
+	rawConfig string
+	intents   []IcebergCommitIntent
+}
+
+func (e *rebuildCommitVerificationRequired) Error() string {
+	first := e.intents[0]
+	return fmt.Sprintf("snapshot rebuild BLOCKED target=%s.%s operation=%s: commit outcome %s must be resolved before target reset", first.TargetNamespace, first.TargetTable, first.OperationID, first.Status)
+}
+
+type verifiedRebuildCommits struct {
+	rawConfig string
+	intents   map[string]IcebergCommitIntent
 }
 
 const jobRecoveryArchiveDDL = `CREATE TABLE IF NOT EXISTS job_recovery_archives (
@@ -29,9 +50,25 @@ const jobRecoveryArchiveDDL = `CREATE TABLE IF NOT EXISTS job_recovery_archives 
 
 // Only an explicit resubmit after a confirmed binlog purge calls this method.
 // Archive, checkpoint reset, new submission fence and snapshot queueing share
-// one transaction. PREPARED outcomes and workers that still hold a lease block
-// the entire operation. Ordinary DeleteJobState retains its stricter guard.
-func (s *MySQLJobStore) RequestJobRebuild(ctx context.Context, offsets OffsetStore, jobID, submissionID, stateKey string) (JobRebuildResult, error) {
+// one transaction. Catalog verification runs between transactions so a slow
+// catalog does not hold registry locks.
+func (s *MySQLJobStore) RequestJobRebuild(ctx context.Context, offsets OffsetStore, jobID, submissionID, stateKey string, verify ...JobRebuildCommitVerifier) (JobRebuildResult, error) {
+	result, err := s.requestJobRebuild(ctx, offsets, jobID, submissionID, stateKey, nil)
+	var pending *rebuildCommitVerificationRequired
+	if len(verify) == 0 || verify[0] == nil || !errors.As(err, &pending) {
+		return result, err
+	}
+	proof := &verifiedRebuildCommits{rawConfig: pending.rawConfig, intents: make(map[string]IcebergCommitIntent, len(pending.intents))}
+	for _, intent := range pending.intents {
+		proof.intents[intent.OperationID] = intent
+	}
+	if err := verify[0](ctx, pending.config, submissionID, stateKey, pending.intents); err != nil {
+		return result, fmt.Errorf("snapshot rebuild BLOCKED: %w", err)
+	}
+	return s.requestJobRebuild(ctx, offsets, jobID, submissionID, stateKey, proof)
+}
+
+func (s *MySQLJobStore) requestJobRebuild(ctx context.Context, offsets OffsetStore, jobID, submissionID, stateKey string, proof *verifiedRebuildCommits) (JobRebuildResult, error) {
 	var result JobRebuildResult
 	base, ok := offsets.(*MySQLOffsetStore)
 	if !ok || base.target == "" || base.target != s.target {
@@ -47,7 +84,7 @@ func (s *MySQLJobStore) RequestJobRebuild(ctx context.Context, offsets OffsetSto
 	if err != nil {
 		return result, err
 	}
-	if currentSubmission != submissionID || currentKey != stateKey || owner != "" || role == string(JobExecutionRoleAll) || desired != string(DesiredStateStopped) || (status != "FAILED" && status != "STOPPED" && status != "PAUSED") {
+	if currentSubmission != submissionID || currentKey != stateKey || owner != "" || role == string(JobExecutionRoleAll) || desired != string(DesiredStateStopped) || (status != "FAILED" && status != "STOPPED" && status != "PAUSED" && status != "BLOCKED") {
 		return result, fmt.Errorf("snapshot rebuild BLOCKED: job changed or previous worker has not released ownership: %w", ErrWorkerOwnershipLost)
 	}
 	var cfg config.JobConfig
@@ -57,34 +94,41 @@ func (s *MySQLJobStore) RequestJobRebuild(ctx context.Context, offsets OffsetSto
 	if err := config.ValidateIcebergSnapshotRebuild(&cfg); err != nil {
 		return result, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT operation_id,state_key,status,job_id FROM iceberg_commit_intents WHERE state_key=? OR job_id=? FOR UPDATE`, stateKey, jobID)
+	if proof != nil && proof.rawConfig != rawConfig {
+		return result, fmt.Errorf("snapshot rebuild BLOCKED: saved configuration changed during commit verification")
+	}
+	reader := &MySQLOffsetStore{db: s.db, runner: tx}
+	intents, err := reader.listIcebergCommits(ctx, true, "state_key = ? OR job_id = ?", stateKey, jobID)
 	if err != nil {
 		return result, err
 	}
-	var blocked error
-	for rows.Next() {
-		var operation, key, outcome, receiptJob string
-		if err := rows.Scan(&operation, &key, &outcome, &receiptJob); err != nil {
-			blocked = err
-			break
+	var unverified, verified []IcebergCommitIntent
+	for _, intent := range intents {
+		if intent.JobID != jobID || (intent.StateKey != stateKey && intent.StateKey != jobID) {
+			return result, fmt.Errorf("snapshot rebuild BLOCKED operation=%s: receipt belongs to another state key", intent.OperationID)
 		}
-		if outcome != IcebergCommitCommitted {
-			blocked = fmt.Errorf("snapshot rebuild BLOCKED operation=%s: commit outcome %s must be resolved before target reset", operation, outcome)
-			break
-		}
-		if receiptJob != jobID || (key != stateKey && key != jobID) {
-			blocked = fmt.Errorf("snapshot rebuild BLOCKED operation=%s: receipt belongs to another state key", operation)
-			break
+		switch intent.Status {
+		case IcebergCommitCommitted:
+		case IcebergCommitPrepared:
+			if proof != nil && proof.intents[intent.OperationID] == intent {
+				verified = append(verified, intent)
+			} else {
+				unverified = append(unverified, intent)
+			}
+		default:
+			return result, fmt.Errorf("snapshot rebuild BLOCKED operation=%s: unexpected receipt status %s", intent.OperationID, intent.Status)
 		}
 	}
-	if err := rows.Err(); blocked == nil {
-		blocked = err
+	if len(unverified) != 0 {
+		return result, &rebuildCommitVerificationRequired{config: &cfg, rawConfig: rawConfig, intents: unverified}
 	}
-	rows.Close()
-	if blocked != nil {
-		return result, blocked
+	var catalogVerified []string
+	for _, intent := range verified {
+		if err := reader.MarkIcebergCommitCommitted(ctx, intent.StateKey, intent.OperationID); err != nil {
+			return result, err
+		}
+		catalogVerified = append(catalogVerified, intent.OperationID)
 	}
-	reader := &MySQLOffsetStore{db: s.db, runner: tx}
 	type archivedState struct {
 		Key      string
 		Offset   *Offset
@@ -114,9 +158,10 @@ func (s *MySQLJobStore) RequestJobRebuild(ctx context.Context, offsets OffsetSto
 		states = append(states, state)
 	}
 	payload, err := json.Marshal(struct {
-		Config json.RawMessage
-		States []archivedState
-	}{json.RawMessage(rawConfig), states})
+		Config          json.RawMessage
+		States          []archivedState
+		CatalogVerified []string `json:",omitempty"`
+	}{json.RawMessage(rawConfig), states, catalogVerified})
 	if err != nil {
 		return result, err
 	}

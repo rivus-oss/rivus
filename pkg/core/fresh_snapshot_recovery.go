@@ -87,7 +87,8 @@ func (m *JobManager) rebuildPurgedIcebergJob(job *Job, admissionErr error) error
 	if err := m.ensureJobStoreReady(ctx); err != nil {
 		return blocked(err)
 	}
-	result, err := rebuilder.RequestJobRebuild(ctx, store, job.Config.ID, job.SubmissionID(), key)
+	verify := m.reg.RebuildCommitVerifier("iceberg_native")
+	result, err := rebuilder.RequestJobRebuild(ctx, store, job.Config.ID, job.SubmissionID(), key, verify)
 	if err != nil {
 		return blocked(err)
 	}
@@ -103,9 +104,14 @@ func (m *JobManager) rebuildPurgedIcebergJob(job *Job, admissionErr error) error
 	return nil
 }
 
-func jobFreshSnapshotOnResubmit(job *Job) (bool, error) {
+func jobFreshSnapshotOnResubmit(job *Job, archiveForCutoffs bool) (bool, error) {
 	if !jobCheckpointBinlogPurged(job) {
 		return false, nil
+	}
+	if archiveForCutoffs {
+		// The rebuild transaction checks the old epoch and its receipts. The
+		// worker's fresh-start check applies after that epoch is archived.
+		return true, nil
 	}
 	sinkType, _ := job.pickSink()
 	if sinkType == "iceberg_native" {

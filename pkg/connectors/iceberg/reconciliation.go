@@ -10,6 +10,7 @@ import (
 
 	iceberglib "github.com/apache/iceberg-go"
 	icetable "github.com/apache/iceberg-go/table"
+	"github.com/gerinsp/rivus/pkg/config"
 	"github.com/gerinsp/rivus/pkg/meta"
 	"github.com/gerinsp/rivus/pkg/model"
 )
@@ -78,6 +79,33 @@ func recoverableMetadataOperation(op string) bool {
 	return op == "schema" || op == "schema-rewrite" || op == "create_table" || op == "snapshot-rolling-properties"
 }
 
+func verifyRebuildCommits(ctx context.Context, cfg *config.JobConfig, submissionID, stateKey string, intents []meta.IcebergCommitIntent) error {
+	sinkConfig, err := decodeIcebergConfig(cfg.Sink.Config)
+	if err != nil {
+		return err
+	}
+	cat, err := newCatalogWithRetry(ctx, sinkConfig)
+	if err != nil {
+		return fmt.Errorf("open Iceberg catalog to verify retained writes: %w", err)
+	}
+	s := &Sink{cfg: sinkConfig, catalog: cat, jobID: cfg.ID, stateKey: stateKey}
+	if cfg.Metadata[config.IcebergRebuildScopedKey] == submissionID {
+		s.scopedRebuildToken = submissionID
+	}
+	for _, intent := range intents {
+		var err error
+		if intent.Kind == "rebuild" {
+			err = s.proveTrinoRebuildIntent(ctx, intent)
+		} else {
+			err = s.proveIcebergIntent(ctx, intent)
+		}
+		if err != nil {
+			return fmt.Errorf("target=%s.%s operation=%s (%s): %w", intent.TargetNamespace, intent.TargetTable, intent.OperationID, intent.Operation, err)
+		}
+	}
+	return nil
+}
+
 // Only positive catalog evidence is conclusive. Absence may mean a request is
 // still in flight, history has expired, or the table has been replaced.
 func (s *Sink) proveIcebergIntent(ctx context.Context, intent meta.IcebergCommitIntent) error {
@@ -108,28 +136,35 @@ func (s *Sink) loadProvenIcebergTable(ctx context.Context, intent meta.IcebergCo
 	if err != nil {
 		return nil, fmt.Errorf("load recovery target: %w", err)
 	}
+	if err := verifyIcebergCommitMarker(tbl, intent); err != nil {
+		return nil, err
+	}
+	return tbl, nil
+}
+
+func verifyIcebergCommitMarker(tbl *icetable.Table, intent meta.IcebergCommitIntent) error {
 	if intent.TargetUUID != "" && tbl.Metadata().TableUUID().String() != intent.TargetUUID {
-		return nil, fmt.Errorf("native recovery target generation changed")
+		return fmt.Errorf("native recovery target generation changed")
 	}
 	key, want := "rivus.commit."+intent.OperationID, icebergIntentFingerprint(intent)
 	if recoverableMetadataOperation(intent.Operation) && intent.Operation != "schema-rewrite" {
 		if tbl.Properties()[key] == want {
-			return tbl, nil
+			return nil
 		}
-		return nil, fmt.Errorf("metadata commit marker absent or mismatched")
+		return fmt.Errorf("metadata commit marker absent or mismatched")
 	}
 	// Require the evidence on the current main ancestry. A snapshot on an
 	// abandoned branch or rolled-back history cannot justify skipping data.
 	for snap := tbl.CurrentSnapshot(); snap != nil; {
 		if snap.Summary != nil && snap.Summary.Properties[key] == want {
-			return tbl, nil
+			return nil
 		}
 		if snap.ParentSnapshotID == nil {
 			break
 		}
 		snap = tbl.SnapshotByID(*snap.ParentSnapshotID)
 	}
-	return nil, fmt.Errorf("matching operation not found in retained main snapshot ancestry")
+	return fmt.Errorf("matching operation not found in retained main snapshot ancestry")
 }
 
 // Version 2 keeps each event's offset alongside the original identity hash.

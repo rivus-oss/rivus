@@ -17,6 +17,7 @@ import (
 	icetable "github.com/apache/iceberg-go/table"
 
 	"github.com/gerinsp/rivus/pkg/config"
+	"github.com/gerinsp/rivus/pkg/meta"
 	"github.com/gerinsp/rivus/pkg/model"
 	"github.com/gerinsp/rivus/pkg/util"
 )
@@ -491,6 +492,68 @@ func TestCatalogCommitClassificationAllowsProvenConflictRetry(t *testing.T) {
 		if err := classifyCatalogCommitError(nil, cause); err == nil || !util.IsPermanent(err) || !errors.Is(err, cause) {
 			t.Fatalf("ambiguous commit cause %v = %v, want permanent error preserving cause", cause, err)
 		}
+	}
+}
+
+func TestIcebergConflictChecksExactMarkerBeforeOuterRetry(t *testing.T) {
+	for _, matching := range []bool{true, false} {
+		name := "other operation remains a conflict"
+		if matching {
+			name = "already committed operation is reused"
+		}
+		t.Run(name, func(t *testing.T) {
+			tbl, catalog := newEqualityDeltaTestTable(t)
+			ctx := context.Background()
+			settings := tbl.NewTransaction()
+			if err := settings.SetProperties(iceberglib.Properties{icetable.CommitNumRetriesKey: "0"}); err != nil {
+				t.Fatal(err)
+			}
+			tbl, err := settings.Commit(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent := meta.IcebergCommitIntent{OperationID: "attempted", BatchID: "batch-1", Operation: "append", TargetNamespace: "bronze", TargetTable: "orders"}
+			ctx = context.WithValue(ctx, icebergIntentKey{}, intent)
+			rows := []map[string]interface{}{{"id": int64(1), "status": "ready"}}
+			catalog.failCommitAt = catalog.commitAttempts + 1
+			catalog.onConflict = func(cat *equalityDeltaTestCatalog) {
+				existing := intent
+				if !matching {
+					existing.BatchID = "different-batch"
+				}
+				current, err := cat.LoadTable(ctx, tbl.Identifier())
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader, release, err := buildRecordReader(current.Schema(), rows)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+				permitted := context.WithValue(ctx, icebergIntentKey{}, existing)
+				if _, err := current.Append(permitted, reader, icebergCommitProperties(permitted, nil)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reader, release, err := buildRecordReader(tbl.Schema(), rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			updated, err := commitAppend(ctx, tbl, reader, icebergCommitProperties(ctx, nil))
+			if !matching {
+				if updated != nil || !errors.Is(err, icetable.ErrCommitFailed) {
+					t.Fatalf("different proof accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || updated == nil || len(updated.Metadata().Snapshots()) != 1 {
+				t.Fatalf("did not reuse committed snapshot: %v", err)
+			}
+			if count, err := countIcebergTableRows(ctx, updated); err != nil || count != 1 {
+				t.Fatalf("rows = %d, error = %v", count, err)
+			}
+		})
 	}
 }
 

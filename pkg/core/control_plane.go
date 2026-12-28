@@ -254,15 +254,15 @@ func (m *JobManager) resubmitDurableJob(job *Job) (*Job, error) {
 	if role != meta.JobExecutionRoleSnapshot && role != meta.JobExecutionRoleStreaming {
 		role = executionRoleForConfig(job.Config)
 	}
-	freshSnapshot, err := jobFreshSnapshotOnResubmit(job)
+	// A purged binlog and automatic cutoffs require a new submission, including
+	// when a previous scoped snapshot has a partially saved checkpoint.
+	writeMode := strings.ToLower(strings.TrimSpace(state.SnapshotWriteMode))
+	archiveForCutoffs := writeMode == config.IcebergSnapshotAutoCutoffWriteMode || writeMode == config.IcebergSnapshotArchiveCutoffWriteMode
+	freshSnapshot, err := jobFreshSnapshotOnResubmit(job, archiveForCutoffs)
 	if err != nil && !errors.Is(err, meta.ErrJobStateCleanupBlocked) {
 		return nil, err
 	}
-	// Cutoff plans are tied to a submission. A confirmed purge requires a new
-	// plan even when the previous run has no Iceberg commit receipts to archive.
-	// Use the saved mode because the master's job may predate a config edit.
-	writeMode := strings.ToLower(strings.TrimSpace(state.SnapshotWriteMode))
-	if freshSnapshot && (writeMode == config.IcebergSnapshotAutoCutoffWriteMode || writeMode == config.IcebergSnapshotArchiveCutoffWriteMode) {
+	if freshSnapshot && archiveForCutoffs {
 		err = errors.New("saved MySQL binlog has been purged; automatic snapshot cutoffs require a new submission")
 	}
 	if err != nil {

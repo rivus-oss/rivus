@@ -115,6 +115,36 @@ func (s *Sink) confirmTrinoRebuildIntent(ctx context.Context, intent meta.Iceber
 	if err := meta.CheckOwnership(ctx, s.offsetSto); err != nil {
 		return util.Permanent(err)
 	}
+	if err := s.proveTrinoRebuildIntent(ctx, intent); err != nil {
+		return err
+	}
+	if err := meta.CheckOwnership(ctx, s.offsetSto); err != nil {
+		return util.Permanent(err)
+	}
+	if intent.Status == meta.IcebergCommitCommitted {
+		return nil
+	}
+	store, err := s.icebergIntentStore()
+	if err != nil {
+		return err
+	}
+	if err := store.MarkIcebergCommitCommitted(ctx, intent.StateKey, intent.OperationID); err != nil {
+		// A response can be lost after the idempotent state transition, or a
+		// concurrent startup/preflight verifier may have confirmed it already.
+		intents, readErr := store.ListIcebergCommits(ctx, intent.StateKey)
+		if readErr == nil {
+			for _, durable := range intents {
+				if durable.OperationID == intent.OperationID && durable.Status == meta.IcebergCommitCommitted && icebergIntentFingerprint(durable) == icebergIntentFingerprint(intent) && durable.TrinoQueryID == intent.TrinoQueryID {
+					return meta.CheckOwnership(ctx, s.offsetSto)
+				}
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Sink) proveTrinoRebuildIntent(ctx context.Context, intent meta.IcebergCommitIntent) error {
 	if err := s.validateTrinoRebuildIntentIdentity(intent); err != nil {
 		return err
 	}
@@ -126,7 +156,7 @@ func (s *Sink) confirmTrinoRebuildIntent(ctx context.Context, intent meta.Iceber
 		return fmt.Errorf("Trino rebuild target generation changed operation=%s", intent.OperationID)
 	}
 	if intent.Status == meta.IcebergCommitCommitted {
-		return meta.CheckOwnership(ctx, s.offsetSto)
+		return nil
 	}
 	// QueryInfo is authoritative execution state, unlike diagnostic statement
 	// stats. Require exact query text and the UUID of the original target.
@@ -167,26 +197,6 @@ func (s *Sink) confirmTrinoRebuildIntent(ctx context.Context, intent meta.Iceber
 	}
 	if tbl.Metadata().TableUUID().String() != intent.TargetUUID {
 		return fmt.Errorf("Trino rebuild target generation changed operation=%s", intent.OperationID)
-	}
-	if err := meta.CheckOwnership(ctx, s.offsetSto); err != nil {
-		return util.Permanent(err)
-	}
-	store, err := s.icebergIntentStore()
-	if err != nil {
-		return err
-	}
-	if err := store.MarkIcebergCommitCommitted(ctx, intent.StateKey, intent.OperationID); err != nil {
-		// A response can be lost after the idempotent state transition, or a
-		// concurrent startup/preflight verifier may have confirmed it already.
-		intents, readErr := store.ListIcebergCommits(ctx, intent.StateKey)
-		if readErr == nil {
-			for _, durable := range intents {
-				if durable.OperationID == intent.OperationID && durable.Status == meta.IcebergCommitCommitted && icebergIntentFingerprint(durable) == icebergIntentFingerprint(intent) && durable.TrinoQueryID == intent.TrinoQueryID {
-					return meta.CheckOwnership(ctx, s.offsetSto)
-				}
-			}
-		}
-		return err
 	}
 	return nil
 }

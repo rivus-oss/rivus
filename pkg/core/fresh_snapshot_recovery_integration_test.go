@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gerinsp/rivus/pkg/config"
+	"github.com/gerinsp/rivus/pkg/connector"
 	"github.com/gerinsp/rivus/pkg/meta"
 	"github.com/google/uuid"
 )
@@ -45,12 +46,14 @@ func TestPurgedBinlogResubmitUsesSavedCutoffConfigForNewSubmission(t *testing.T)
 	defer db.Close()
 
 	for _, tc := range []struct {
-		name, mode, expectedMode string
-		prepared                 bool
+		name, mode, expectedMode   string
+		prepared, verified, scoped bool
 	}{
-		{"count cutoff", config.IcebergSnapshotAutoCutoffWriteMode, config.IcebergRebuildScopedNativeWriteMode, false},
-		{"archive cutoff", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, false},
-		{"archive cutoff with unresolved write", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, true},
+		{"count cutoff", config.IcebergSnapshotAutoCutoffWriteMode, config.IcebergRebuildScopedNativeWriteMode, false, false, false},
+		{"archive cutoff", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, false, false, false},
+		{"archive cutoff with unresolved write", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, true, false, false},
+		{"archive cutoff with confirmed write", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, true, true, false},
+		{"unfinished scoped cutoff with confirmed write", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := newTestJobConfig("purged_cutoff_" + strings.ReplaceAll(uuid.NewString(), "-", ""))
@@ -59,7 +62,8 @@ func TestPurgedBinlogResubmitUsesSavedCutoffConfigForNewSubmission(t *testing.T)
 			}}
 			// The master's cached job config can predate a saved config edit.
 			cfg.Sink = &config.ConnectorSpec{Type: "iceberg_native", Config: map[string]any{"snapshot_write_mode": "legacy"}}
-			manager := NewJobManager(nil, WithJobStore(registry), WithControlPlaneRole())
+			reg := connector.NewRegistry()
+			manager := NewJobManager(reg, WithJobStore(registry), WithControlPlaneRole())
 			job := manager.newManagedJob(cfg)
 			job.metaStore = offsets
 			job.setStatus(JobStatusFailed)
@@ -93,6 +97,10 @@ func TestPurgedBinlogResubmitUsesSavedCutoffConfigForNewSubmission(t *testing.T)
 				"trino_delete":                     map[string]any{"uri": "http://127.0.0.1:49318"},
 			}}
 			saved.Metadata = map[string]string{config.IcebergRebuildFullResetKey: submission}
+			if tc.scoped {
+				saved.Metadata = map[string]string{config.IcebergRebuildScopedKey: submission}
+				*cfg = saved
+			}
 			if err := registry.SaveJob(ctx, meta.PersistedJob{
 				ID: cfg.ID, Config: &saved, MetaKey: key, SubmissionID: submission,
 				DesiredState: meta.DesiredStateStopped, ExecutionRole: meta.JobExecutionRoleStreaming, LastStatus: string(JobStatusFailed),
@@ -109,9 +117,17 @@ func TestPurgedBinlogResubmitUsesSavedCutoffConfigForNewSubmission(t *testing.T)
 					t.Fatal(err)
 				}
 			}
+			if tc.verified {
+				reg.RegisterRebuildCommitVerifier("iceberg_native", func(_ context.Context, cfg *config.JobConfig, currentSubmission, currentKey string, receipts []meta.IcebergCommitIntent) error {
+					if cfg.Sink.Config["snapshot_write_mode"] != tc.mode || currentSubmission != submission || currentKey != key || len(receipts) != 1 || receipts[0].OperationID != operation {
+						t.Fatal("verifier did not receive the saved job and exact receipt")
+					}
+					return nil
+				})
+			}
 
 			_, resubmitErr := manager.RequestResubmit(cfg.ID)
-			if tc.prepared {
+			if tc.prepared && !tc.verified {
 				if resubmitErr == nil || !strings.Contains(resubmitErr.Error(), "PREPARED") {
 					t.Fatalf("unresolved write was not blocked: %v", resubmitErr)
 				}

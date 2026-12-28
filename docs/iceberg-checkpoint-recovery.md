@@ -39,11 +39,11 @@ For durable split-worker jobs, an explicit **Resubmit** after source diagnostics
 
 - The old job is terminal, desired `STOPPED`, its submission and state key still match, and its worker has released ownership.
 - Registry and offsets share the same MySQL database.
-- Every retained intent is `COMMITTED`; `PREPARED`/`UNKNOWN`, another state key or another job's receipt blocks the reset.
+- Every retained intent is `COMMITTED` or can be confirmed from matching catalog evidence during resubmit. Unresolved outcomes and receipts from other jobs or state keys block the reset.
 - Source tables are explicitly selected and every target is configured for full truncate: `truncate-append`, or `auto` with covering `snapshot_truncate_tables` and the required wildcard opt-in. Excluded targets and `auto` with `snapshot_replace_filters` are rejected.
 - Selected source tables have no snapshot filters. Target reset uses the native executor and durable catalog commit guard; Trino reset is rejected for this path.
 
-One serializable transaction archives the original config, public/internal checkpoints, snapshot state/progress and unchanged receipts in `job_recovery_archives`, clears active recovery state, replaces the submission token and queues a fresh snapshot with `resume_requested=FALSE`. Failure to archive or clear any row rolls back every change. The new worker follows the existing snapshot/handoff/CDC flow; stale checkpoint/intent writes fail the existing ownership fence.
+Rivus checks `PREPARED` receipts before resubmitting. The check reads the matching Iceberg commit marker or the recorded Trino query outcome. If the evidence is missing or mismatched, the error identifies the target table and operation. One serializable transaction rechecks the saved config and receipts, records verified outcomes, archives the old state, and queues a fresh snapshot with a new submission ID. A failed archive or reset rolls back the whole transaction.
 
 The archive contains credentials from the original config and must receive the same access protection as `job_registry`. Logs expose only job/archive/submission IDs. Archives have no automatic expiry. They preserve evidence; they are not a target-data backup or an automatic rollback procedure.
 
@@ -176,6 +176,8 @@ The redundant-key issue was specific to unpartitioned filtered/legacy v2 recover
 After each physical chunk is staged, v2 releases the source row maps before Parquet construction. Unpartitioned equality deletes retain only primary keys; partitioned deletes retain their required before-images. This matches the normal rolling path's payload lifetime and avoids holding an entire wide source batch alongside Arrow/Parquet buffers. Commit retries read the spool. Failed staging or commit returns a failed acknowledgement; source progress advances only after a successful commit, and restart rereads the unacknowledged range.
 
 Native append/delete, equality-delete and spooled writes distinguish preparation failures from errors after `Transaction.Commit` starts. Explicit preparation errors prove that no catalog commit was attempted, so the guard removes only that operation's intent under the existing ownership fence and returns the original error. If intent cleanup fails, the receipt and both errors remain available. Transport failures after the catalog boundary still retain PREPARED and require positive recovery evidence; absence of a catalog marker is not rejection proof. Historical incomplete equality-delete cleanup logs can supply pre-catalog evidence only when correlated with the exact operation and exclusive writer, and the corresponding version's control flow has been inspected.
+
+When a definitive native catalog conflict reaches Rivus's retry loop, Rivus refreshes the table and looks for the exact operation marker before retrying or discarding staged files. Matching evidence lets Rivus finish the original operation and reuse the committed snapshot.
 
 If a sink-confirmed scoped snapshot completes but its start binlog has purged before CDC, ordinary resubmit archives that completed epoch and starts a new guarded scoped snapshot with the original filters. It cannot continue from a newer binlog without recovering the missing range. Unfinished snapshots and ambiguous receipts keep their stricter admission rules.
 

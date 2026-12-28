@@ -443,7 +443,7 @@ func (m *JobManager) Resubmit(id string) (*Job, error) {
 			}
 		}
 		mode := config.JobModeResume
-		freshSnapshot, err := jobFreshSnapshotOnResubmit(job)
+		freshSnapshot, err := jobFreshSnapshotOnResubmit(job, false)
 		if err != nil {
 			return nil, err
 		}

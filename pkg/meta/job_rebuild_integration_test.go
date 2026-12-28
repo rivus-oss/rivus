@@ -21,7 +21,7 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 		t.Skip("isolated Colima fixture opt-in")
 	}
 	for _, protocol := range []string{"native", "filtered-trino"} {
-		for _, fault := range []string{"success", "PREPARED", "active lease", "stale submission", "stale state key", "another state key", "archive failure", "reset failure", "unconfigured reset", "duplicate request"} {
+		for _, fault := range []string{"success", "PREPARED", "verified prepared", "unproven prepared", "changed receipt during proof", "config changed during proof", "active lease during proof", "verified archive failure", "active lease", "stale submission", "stale state key", "another state key", "archive failure", "reset failure", "unconfigured reset", "duplicate request"} {
 			t.Run(protocol+"/"+fault, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
@@ -59,6 +59,9 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 					cfg.Sink.Config["snapshot_write_mode"] = "append"
 				}
 				before := PersistedJob{ID: id, SubmissionID: submission, MetaKey: key, Config: cfg, DesiredState: DesiredStateStopped, ExecutionRole: JobExecutionRoleStreaming, LastStatus: "FAILED"}
+				if protocol == "filtered-trino" && fault == "verified prepared" {
+					before.LastStatus = "BLOCKED"
+				}
 				if err := registry.SaveJob(ctx, before); err != nil {
 					t.Fatal(err)
 				}
@@ -89,7 +92,8 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 				if err := offsets.BeginIcebergCommit(ctx, intent); err != nil {
 					t.Fatal(err)
 				}
-				if fault != "PREPARED" {
+				prepared := fault == "PREPARED" || fault == "verified prepared" || fault == "unproven prepared" || strings.HasSuffix(fault, "during proof") || fault == "verified archive failure"
+				if !prepared {
 					if err := offsets.MarkIcebergCommitCommitted(ctx, intentKey, op); err != nil {
 						t.Fatal(err)
 					}
@@ -106,7 +110,7 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 				if fault == "stale state key" {
 					requestedKey = id + "_wrong"
 				}
-				if fault == "archive failure" || fault == "reset failure" {
+				if fault == "archive failure" || fault == "verified archive failure" || fault == "reset failure" {
 					trigger := "fail_" + id
 					stmt := "CREATE TRIGGER " + trigger + " BEFORE INSERT ON job_recovery_archives FOR EACH ROW BEGIN IF NEW.job_id='" + id + "' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected archive failure'; END IF; END"
 					if fault == "reset failure" {
@@ -117,12 +121,35 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 					}
 					defer db.Exec("DROP TRIGGER IF EXISTS " + trigger)
 				}
-				result, err := registry.RequestJobRebuild(ctx, offsets, id, requestedSubmission, requestedKey)
+				var verify JobRebuildCommitVerifier
+				if prepared && fault != "PREPARED" {
+					verify = func(ctx context.Context, cfg *config.JobConfig, currentSubmission, currentKey string, receipts []IcebergCommitIntent) error {
+						if cfg.ID != id || currentSubmission != submission || currentKey != key || len(receipts) != 1 || receipts[0].OperationID != op || receipts[0].Status != IcebergCommitPrepared {
+							t.Fatalf("unexpected receipt passed to verifier: %+v", receipts)
+						}
+						switch fault {
+						case "unproven prepared":
+							return errors.New("no matching catalog marker")
+						case "changed receipt during proof":
+							_, err := db.ExecContext(ctx, "UPDATE iceberg_commit_intents SET batch_id='replacement' WHERE operation_id=?", op)
+							return err
+						case "config changed during proof":
+							_, err := db.ExecContext(ctx, "UPDATE job_registry SET config_json=JSON_SET(config_json, '$.name', 'changed') WHERE job_id=?", id)
+							return err
+						case "active lease during proof":
+							_, err := db.ExecContext(ctx, "UPDATE job_registry SET lease_owner='new-owner',lease_until=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE job_id=?", id)
+							return err
+						default:
+							return nil
+						}
+					}
+				}
+				result, err := registry.RequestJobRebuild(ctx, offsets, id, requestedSubmission, requestedKey, verify)
 				var archiveCount int
 				if e := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM job_recovery_archives WHERE job_id=?", id).Scan(&archiveCount); e != nil {
 					t.Fatal(e)
 				}
-				if fault != "success" && fault != "duplicate request" {
+				if fault != "success" && fault != "duplicate request" && fault != "verified prepared" {
 					if err == nil || result.ArchiveID != "" || archiveCount != 0 {
 						t.Fatalf("unsafe rebuild result=%+v error=%v archives=%d", result, err, archiveCount)
 					}
@@ -133,6 +160,9 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 					intents, e := offsets.ListIcebergCommits(ctx, intentKey)
 					if e != nil || len(intents) != 1 {
 						t.Fatal("failed rebuild lost receipt")
+					}
+					if prepared && intents[0].Status != IcebergCommitPrepared {
+						t.Fatal("failed rebuild confirmed a receipt")
 					}
 					st, e := offsets.GetSnapshotState(ctx, key)
 					if e != nil || !st.CompletionConfirmed() {
@@ -159,8 +189,9 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 					t.Fatal(err)
 				}
 				var archive struct {
-					Config config.JobConfig
-					States []struct {
+					Config          config.JobConfig
+					CatalogVerified []string
+					States          []struct {
 						Key      string
 						Offset   *Offset
 						Snapshot *SnapshotState
@@ -173,6 +204,9 @@ func TestJobRebuildRealMySQLArchivesAtomicallyAndFencesOldSubmission(t *testing.
 				}
 				if archive.Config.ID != id || len(archive.States) != 2 || archive.States[0].Offset.BinlogPos != 4 || !archive.States[0].Snapshot.CompletionConfirmed() || archive.States[0].Progress.NextOffset != 10 || len(archive.States[0].Intents) != 1 || archive.States[0].Intents[0].OperationID != op || archive.States[0].Intents[0].ReplayKeys != intent.ReplayKeys {
 					t.Fatal("archive omitted recovery evidence")
+				}
+				if fault == "verified prepared" && (len(archive.CatalogVerified) != 1 || archive.CatalogVerified[0] != op || archive.States[0].Intents[0].Status != IcebergCommitCommitted) {
+					t.Fatal("archive omitted catalog verification of the accepted receipt")
 				}
 				if off, e := offsets.GetOffset(ctx, key); e != nil || off != nil {
 					t.Fatal("fresh rebuild kept old checkpoint")

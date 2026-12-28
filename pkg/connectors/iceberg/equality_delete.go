@@ -187,7 +187,7 @@ func (s *Sink) commitEqualityDelta(ctx context.Context, state *tableState, batch
 	// files that an accepted commit references.
 	cleanupStaged = false
 	catalogAttempted = true
-	updated, err = txn.Commit(ctx)
+	updated, err = commitIcebergTransaction(ctx, tbl, txn)
 	if err != nil {
 		if updated == nil && errors.Is(err, icetable.ErrCommitFailed) {
 			cleanupStaged = true
