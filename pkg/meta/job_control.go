@@ -12,11 +12,12 @@ import (
 // JobControlState is the small durable control-plane view needed to coordinate
 // lifecycle actions with split snapshot and streaming workers.
 type JobControlState struct {
-	DesiredState  DesiredState
-	ExecutionRole JobExecutionRole
-	LeaseOwner    string
-	LeaseUntil    time.Time
-	LastStatus    string
+	DesiredState      DesiredState
+	ExecutionRole     JobExecutionRole
+	LeaseOwner        string
+	LeaseUntil        time.Time
+	LastStatus        string
+	SnapshotWriteMode string
 }
 
 // JobControlStore is implemented by durable job stores that can coordinate
@@ -42,7 +43,8 @@ func (s *MySQLJobStore) LoadJobControl(ctx context.Context, jobID string) (*JobC
 		leaseUntil sql.NullTime
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT desired_state, execution_role, lease_owner, lease_until, last_status
+		SELECT desired_state, execution_role, lease_owner, lease_until, last_status,
+		       COALESCE(JSON_UNQUOTE(JSON_EXTRACT(config_json, '$.sink.config.snapshot_write_mode')), '')
 		FROM job_registry
 		WHERE job_id=?`, jobID).Scan(
 		&state.DesiredState,
@@ -50,6 +52,7 @@ func (s *MySQLJobStore) LoadJobControl(ctx context.Context, jobID string) (*JobC
 		&leaseOwner,
 		&leaseUntil,
 		&state.LastStatus,
+		&state.SnapshotWriteMode,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

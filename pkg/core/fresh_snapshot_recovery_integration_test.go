@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"strings"
 	"testing"
@@ -13,6 +14,142 @@ import (
 	"github.com/gerinsp/rivus/pkg/meta"
 	"github.com/google/uuid"
 )
+
+func TestPurgedBinlogResubmitUsesSavedCutoffConfigForNewSubmission(t *testing.T) {
+	if os.Getenv("RIVUS_RECOVERY_INTEGRATION") != "1" {
+		t.Skip("isolated MySQL recovery fixture opt-in")
+	}
+	const dsn = "root:recovery-test-only@tcp(127.0.0.1:49317)/recovery_meta?parseTime=true&timeout=5s"
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	offsets, err := meta.NewMySQLOffsetStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offsets.Close()
+	registry, err := meta.NewMySQLJobStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.Close()
+	if err := offsets.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for _, tc := range []struct {
+		name, mode, expectedMode string
+		prepared                 bool
+	}{
+		{"count cutoff", config.IcebergSnapshotAutoCutoffWriteMode, config.IcebergRebuildScopedNativeWriteMode, false},
+		{"archive cutoff", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, false},
+		{"archive cutoff with unresolved write", config.IcebergSnapshotArchiveCutoffWriteMode, config.IcebergSnapshotArchiveCutoffWriteMode, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newTestJobConfig("purged_cutoff_" + strings.ReplaceAll(uuid.NewString(), "-", ""))
+			cfg.Source = &config.ConnectorSpec{Type: "mysql", Config: map[string]any{
+				"addr": "127.0.0.1:49316", "user": "root", "password": "recovery-test-only", "database": "source_test", "table": "orders",
+			}}
+			// The master's cached job config can predate a saved config edit.
+			cfg.Sink = &config.ConnectorSpec{Type: "iceberg_native", Config: map[string]any{"snapshot_write_mode": "legacy"}}
+			manager := NewJobManager(nil, WithJobStore(registry), WithControlPlaneRole())
+			job := manager.newManagedJob(cfg)
+			job.metaStore = offsets
+			job.setStatus(JobStatusFailed)
+			manager.jobs[cfg.ID] = job
+			manager.executionRoles[cfg.ID] = meta.JobExecutionRoleStreaming
+			key, submission := job.ensureMetaKey(), job.SubmissionID()
+			operation := uuid.NewString()
+			t.Cleanup(func() {
+				_ = offsets.DeleteIcebergCommit(context.Background(), key, operation)
+				_ = offsets.DeleteJobState(context.Background(), key)
+				_ = registry.DeleteJob(context.Background(), cfg.ID)
+				_, _ = db.Exec("DELETE FROM job_recovery_archives WHERE job_id=?", cfg.ID)
+			})
+
+			cutoff := map[string]any{"column": "created_at"}
+			if tc.mode == config.IcebergSnapshotArchiveCutoffWriteMode {
+				cutoff["archive_tables"] = []string{"orders_backup"}
+			}
+			saved := *cfg
+			saved.Source = &config.ConnectorSpec{Type: cfg.Source.Type, Config: map[string]any{}}
+			for key, value := range cfg.Source.Config {
+				saved.Source.Config[key] = value
+			}
+			saved.Source.Config["table_configs"] = map[string]any{
+				"source_test.orders": map[string]any{"snapshot_cutoff": cutoff},
+			}
+			saved.Sink = &config.ConnectorSpec{Type: "iceberg_native", Config: map[string]any{
+				"snapshot_write_mode":              tc.mode,
+				"snapshot_replace_delete_executor": "trino",
+				"snapshot_truncate_tables":         []string{"source_test.orders"},
+				"trino_delete":                     map[string]any{"uri": "http://127.0.0.1:49318"},
+			}}
+			saved.Metadata = map[string]string{config.IcebergRebuildFullResetKey: submission}
+			if err := registry.SaveJob(ctx, meta.PersistedJob{
+				ID: cfg.ID, Config: &saved, MetaKey: key, SubmissionID: submission,
+				DesiredState: meta.DesiredStateStopped, ExecutionRole: meta.JobExecutionRoleStreaming, LastStatus: string(JobStatusFailed),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := meta.Offset{BinlogFile: "mysql-bin.000000", BinlogPos: 4}
+			if err := offsets.SaveOffset(ctx, key, checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			if tc.prepared {
+				intent := meta.IcebergCommitIntent{JobID: cfg.ID, StateKey: key, OperationID: operation, Kind: "metadata", Operation: "create_table"}
+				if err := offsets.BeginIcebergCommit(ctx, intent); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			_, resubmitErr := manager.RequestResubmit(cfg.ID)
+			if tc.prepared {
+				if resubmitErr == nil || !strings.Contains(resubmitErr.Error(), "PREPARED") {
+					t.Fatalf("unresolved write was not blocked: %v", resubmitErr)
+				}
+				intent, err := offsets.GetIcebergCommit(ctx, key, operation)
+				if err != nil || intent == nil || intent.Status != meta.IcebergCommitPrepared {
+					t.Fatalf("unresolved receipt changed: %+v, %v", intent, err)
+				}
+				if job.GetStatus() != JobStatusFailed || job.SubmissionID() != submission {
+					t.Fatal("blocked job changed status or submission")
+				}
+				return
+			}
+			if resubmitErr != nil {
+				t.Fatal(resubmitErr)
+			}
+			if job.GetStatus() != JobStatusQueued || job.SubmissionID() == submission {
+				t.Fatal("fresh snapshot was not queued under a new submission")
+			}
+			if offset, err := offsets.GetOffset(ctx, key); err != nil || offset != nil {
+				t.Fatalf("old checkpoint remains active: %+v, %v", offset, err)
+			}
+			var mode, scopedToken, oldToken string
+			if err := db.QueryRowContext(ctx, `SELECT JSON_UNQUOTE(JSON_EXTRACT(config_json, '$.sink.config.snapshot_write_mode')),
+				COALESCE(JSON_UNQUOTE(JSON_EXTRACT(config_json, '$.metadata.iceberg_rebuild_scoped')), ''),
+				COALESCE(JSON_UNQUOTE(JSON_EXTRACT(config_json, '$.metadata.iceberg_rebuild_full_reset')), '')
+				FROM job_registry WHERE job_id=?`, cfg.ID).Scan(&mode, &scopedToken, &oldToken); err != nil {
+				t.Fatal(err)
+			}
+			if mode != tc.expectedMode || scopedToken != job.SubmissionID() || oldToken != "" {
+				t.Fatalf("new submission settings: mode %s, scoped token %q, obsolete token %q", mode, scopedToken, oldToken)
+			}
+			var archive string
+			if err := db.QueryRowContext(ctx, "SELECT payload_json FROM job_recovery_archives WHERE job_id=? AND submission_id=?", cfg.ID, submission).Scan(&archive); err != nil || !strings.Contains(archive, checkpoint.BinlogFile) {
+				t.Fatalf("previous checkpoint was not archived: %v", err)
+			}
+		})
+	}
+}
 
 func TestFreshSnapshotRealMySQLPurgedBinlogRetainsReceipts(t *testing.T) {
 	if os.Getenv("RIVUS_RECOVERY_INTEGRATION") != "1" {

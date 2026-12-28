@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -66,9 +65,6 @@ func (j *Job) checkFreshSnapshotRecovery(ctx context.Context, store meta.OffsetS
 }
 
 func (m *JobManager) rebuildPurgedIcebergJob(job *Job, admissionErr error) error {
-	if !errors.Is(admissionErr, meta.ErrJobStateCleanupBlocked) {
-		return admissionErr
-	}
 	blocked := func(err error) error {
 		return fmt.Errorf("%w; configured snapshot rebuild unavailable: %w", admissionErr, err)
 	}
@@ -77,9 +73,6 @@ func (m *JobManager) rebuildPurgedIcebergJob(job *Job, admissionErr error) error
 	}
 	if m.workerRole == WorkerRoleAll {
 		return blocked(fmt.Errorf("archived rebuild requires durable split-worker ownership"))
-	}
-	if err := config.ValidateIcebergSnapshotRebuild(job.Config); err != nil {
-		return blocked(err)
 	}
 	rebuilder, ok := m.jobStore.(meta.JobRebuildStore)
 	if !ok {
@@ -106,11 +99,7 @@ func (m *JobManager) rebuildPurgedIcebergJob(job *Job, admissionErr error) error
 	m.mu.Unlock()
 	setObservedJobStatus(job, JobStatusQueued)
 	setObservedFreshSnapshotProgress(job)
-	resetScope := "configured full target reset"
-	if config.IcebergSnapshotRebuildUsesTrino(job.Config) {
-		resetScope = "configured filtered Trino reset with durable statement verification"
-	}
-	log.Printf("[job %s] purged binlog rebuild queued archive_id=%s submission_id=%s; previous checkpoint and confirmed intents archived; snapshot uses %s", job.Config.ID, result.ArchiveID, result.SubmissionID, resetScope)
+	log.Printf("[job %s] purged binlog rebuild queued archive_id=%s submission_id=%s; previous checkpoint and confirmed intents archived", job.Config.ID, result.ArchiveID, result.SubmissionID)
 	return nil
 }
 

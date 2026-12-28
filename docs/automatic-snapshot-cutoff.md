@@ -153,6 +153,10 @@ Retries, restarts and snapshot-to-CDC handoffs reuse the saved dates without
 querying new counts. A new snapshot submission can detect new dates. This does
 not continuously move the cutoff while an existing job is streaming.
 
+In split-worker mode, resubmitting a job with automatic cutoffs after a confirmed
+binlog purge archives the old checkpoint and starts a new snapshot submission.
+An unresolved Iceberg commit still blocks a reset of the target.
+
 Saved plans include a configuration fingerprint. Changed settings or corrupt
 plans stop startup instead of silently changing a partially copied snapshot.
 Enabling this feature on a job with existing checkpoints or retained commit
