@@ -266,6 +266,9 @@ type IcebergConfig struct {
 
 	// Runtime-only proof supplied by the source scope resolver, never accepted from YAML/JSON.
 	SnapshotCutoffResolved bool `yaml:"-" json:"-"`
+	// Keyed by source table. Only the bulk reset excludes these dates. The
+	// scoped snapshot still refreshes live rows by primary key.
+	SnapshotArchiveProtectedDates map[string][]string `yaml:"-" json:"-"`
 }
 
 // IcebergAutoMigrationConfig authorizes bounded data rewrites for selected

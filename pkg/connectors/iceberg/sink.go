@@ -1068,6 +1068,9 @@ func (s *Sink) snapshotReplaceFilterExpression(state *tableState) (iceberglib.Bo
 	if !ok {
 		return nil, "", fmt.Errorf("snapshot_write_mode %s requires snapshot_replace_filters entry for %s", snapshotWriteModeReplaceFilterAppend, state.sourceKey)
 	}
+	if len(s.cfg.SnapshotArchiveProtectedDates[state.sourceKey]) > 0 {
+		return nil, "", fmt.Errorf("protected archive dates require a scoped Trino reset")
+	}
 
 	field, ok := state.table.Schema().FindFieldByNameCaseInsensitive(filterCfg.Column)
 	if !ok {
@@ -1123,6 +1126,29 @@ func (s *Sink) snapshotReplaceFilterTrinoSQL(state *tableState) (string, string,
 		op,
 		lit,
 	)
+	if protected := s.cfg.SnapshotArchiveProtectedDates[state.sourceKey]; len(protected) > 0 {
+		if s.scopedRebuildToken == "" {
+			return "", "", fmt.Errorf("protected archive dates require a scoped Trino reset")
+		}
+		switch field.Type.(type) {
+		case iceberglib.DateType, iceberglib.TimestampType, iceberglib.TimestampNsType, iceberglib.TimestampTzType, iceberglib.TimestampTzNsType:
+		default:
+			return "", "", fmt.Errorf("protected archive dates require a date or timestamp field: %s", field.Name)
+		}
+		dates := make([]string, 0, len(protected))
+		for _, date := range protected {
+			literal, err := trinoLiteralForValue(iceberglib.DateType{}, date)
+			if err != nil {
+				return "", "", fmt.Errorf("invalid protected archive date: %w", err)
+			}
+			dates = append(dates, literal)
+		}
+		query += fmt.Sprintf(" AND CAST(%s AS DATE) NOT IN (%s)", quoteTrinoIdentifier(field.Name), strings.Join(dates, ", "))
+		if len(query) > maxRebuildStatementBytes {
+			return "", "", fmt.Errorf("protected archive dates exceed the Trino reset statement size")
+		}
+		description += fmt.Sprintf(" with %d protected archive dates", len(dates))
+	}
 	return query, description, nil
 }
 

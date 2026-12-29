@@ -127,12 +127,15 @@ sink:
 - If any listed backup has rows, Rivus checks the live primary key and cutoff
   column. An archived row already present in the live table with the same key
   and date does not extend the boundary. The cutoff is the day after the latest
-  dated archive row that this check cannot find in the live table. Rivus
-  generates the same inclusive date filter for MySQL and Iceberg.
+  dated archive row before the current MySQL date that this check cannot find
+  in the live table.
+- In a scoped rebuild, archive-only dates on or after the current MySQL date
+  are excluded from the bulk Iceberg delete. The snapshot still copies live
+  rows on those dates and updates existing Iceberg rows by primary key. An
+  append-only snapshot stops if it needs this protection.
 - Monthly count thresholds do not apply to archive-based tables. A cutoff can
   fall in the current month. Rivus stops before writing if a listed table is
-  missing or unreadable, a populated archive has no usable boundary, or the
-  inferred cutoff falls after the MySQL current date.
+  missing or unreadable or a populated archive has no usable historical boundary.
 
 For a table with no backup, use the regular full snapshot configuration and
 omit `snapshot_cutoff` for that table. Existing count-based tables can share an

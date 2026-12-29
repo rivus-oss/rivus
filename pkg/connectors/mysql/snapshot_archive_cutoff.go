@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -73,18 +74,29 @@ func (s *Source) inspectArchiveCutoff(ctx context.Context, table connector.Table
 
 	live := qualifiedCutoffTable(table.Schema, table.Table)
 	var latest string
+	protectedDates := make(map[string]struct{})
+	reference := today.Format(cutoffDateFormat)
 	for _, name := range archives {
 		if err := validateArchiveDateColumn(ctx, tx, table.Schema, name, cfg.Column); err != nil {
 			return result, err
 		}
-		query := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ DATE_FORMAT(MAX(archived.%s), '%%Y-%%m-%%d') FROM %s archived WHERE NOT EXISTS (SELECT 1 FROM %s live WHERE %s)",
-			cfg.QueryTimeoutSeconds*1000, column, qualifiedCutoffTable(table.Schema, name), live, strings.Join(matches, " AND "))
+		archive := qualifiedCutoffTable(table.Schema, name)
+		archiveOnly := fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s live WHERE %s)", live, strings.Join(matches, " AND "))
+		query := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ DATE_FORMAT(MAX(archived.%s), '%%Y-%%m-%%d') FROM %s archived WHERE archived.%s < ? AND %s",
+			cfg.QueryTimeoutSeconds*1000, column, archive, column, archiveOnly)
 		var day sql.NullString
-		if err := tx.QueryRowContext(ctx, query).Scan(&day); err != nil {
+		if err := tx.QueryRowContext(ctx, query, reference).Scan(&day); err != nil {
 			return result, fmt.Errorf("read archive boundary from %s: %w", name, err)
 		}
 		if day.Valid && day.String > latest {
 			latest = day.String
+		}
+		// Same-day and future rows cannot anchor a cutoff on or before today.
+		// Keep their dates out of the bulk reset if an archive-only copy exists.
+		query = fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ DISTINCT DATE_FORMAT(archived.%s, '%%Y-%%m-%%d') FROM %s archived WHERE archived.%s >= ? AND %s",
+			cfg.QueryTimeoutSeconds*1000, column, archive, column, archiveOnly)
+		if err := collectArchiveProtectedDates(ctx, tx, protectedDates, query, reference); err != nil {
+			return result, fmt.Errorf("read protected archive dates from %s: %w", name, err)
 		}
 	}
 	value, err := archiveCutoffDate(latest, today)
@@ -99,7 +111,39 @@ func (s *Source) inspectArchiveCutoff(ctx context.Context, table connector.Table
 	result.FullSnapshot = false
 	result.ArchiveLastDate = latest
 	result.Value = value
+	for date := range protectedDates {
+		result.ArchiveProtectedDates = append(result.ArchiveProtectedDates, date)
+	}
+	sort.Strings(result.ArchiveProtectedDates)
 	return result, tx.Commit()
+}
+
+func collectArchiveProtectedDates(ctx context.Context, tx *sql.Tx, dates map[string]struct{}, query, reference string) error {
+	rows, err := tx.QueryContext(ctx, query, reference)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var date string
+		if err := rows.Scan(&date); err != nil {
+			return err
+		}
+		dates[date] = struct{}{}
+	}
+	return rows.Err()
+}
+
+func validArchiveProtectedDates(dates []string, reference time.Time) bool {
+	var previous string
+	for _, date := range dates {
+		parsed, err := time.Parse(cutoffDateFormat, date)
+		if err != nil || parsed.Before(reference) || date <= previous {
+			return false
+		}
+		previous = date
+	}
+	return true
 }
 
 func qualifiedCutoffTable(schema, table string) string {

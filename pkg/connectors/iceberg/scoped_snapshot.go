@@ -191,6 +191,11 @@ func (s *Sink) ValidateSnapshotSourceTable(ctx context.Context, schema, table, e
 	if err := config.ValidateIcebergRebuildFilter(expression, scope); err != nil {
 		return err
 	}
+	if len(s.cfg.SnapshotArchiveProtectedDates[state.sourceKey]) > 0 {
+		if _, _, err := s.snapshotReplaceFilterTrinoSQL(state); err != nil {
+			return err
+		}
+	}
 	if !filtered && !s.snapshotTruncateForState(state) {
 		return fmt.Errorf("unfiltered source has no configured full reset")
 	}

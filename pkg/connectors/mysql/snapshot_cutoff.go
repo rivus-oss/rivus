@@ -25,13 +25,14 @@ type snapshotMonthCount struct {
 }
 
 type snapshotCutoffResult struct {
-	FullSnapshot      bool   `json:"full_snapshot,omitempty"`
-	ArchiveLastDate   string `json:"archive_last_date,omitempty"`
-	Column            string `json:"column"`
-	Value             string `json:"value"`
-	ExcludedRows      int64  `json:"excluded_rows"`
-	BoundaryMonthRows int64  `json:"boundary_month_rows"`
-	PreviousMonthRows int64  `json:"previous_month_rows"`
+	FullSnapshot          bool     `json:"full_snapshot,omitempty"`
+	ArchiveLastDate       string   `json:"archive_last_date,omitempty"`
+	ArchiveProtectedDates []string `json:"archive_protected_dates,omitempty"`
+	Column                string   `json:"column"`
+	Value                 string   `json:"value"`
+	ExcludedRows          int64    `json:"excluded_rows"`
+	BoundaryMonthRows     int64    `json:"boundary_month_rows"`
+	PreviousMonthRows     int64    `json:"previous_month_rows"`
 }
 
 type snapshotCutoffPlan struct {
@@ -41,6 +42,9 @@ type snapshotCutoffPlan struct {
 	ReferenceMonth     string                          `json:"reference_month"`
 	Tables             map[string]snapshotCutoffResult `json:"tables"`
 }
+
+// An older worker must reject plans whose bulk reset protects archive dates.
+const archiveProtectionPlanVersion = 3
 
 // A completed, sufficiently populated last month anchors the search. Walk back
 // through retained months until both a sparse preceding month and a large jump
@@ -254,6 +258,12 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 			if err != nil {
 				return nil, fmt.Errorf("snapshot cutoff %s: %w", key, err)
 			}
+			if len(result.ArchiveProtectedDates) > 0 {
+				if jctx.Metadata[config.IcebergRebuildScopedKey] != jctx.SubmissionID {
+					return nil, fmt.Errorf("snapshot cutoff %s: protecting archive dates requires a scoped snapshot rebuild", key)
+				}
+				plan.Version = archiveProtectionPlanVersion
+			}
 			plan.Tables[key] = result
 		}
 		encoded, err := json.Marshal(plan)
@@ -273,7 +283,8 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 	if err := json.Unmarshal([]byte(payload), &plan); err != nil {
 		return nil, fmt.Errorf("decode saved snapshot cutoff: %w", err)
 	}
-	if plan.Version != version || plan.ConfigHash != hashString || len(plan.Tables) != len(selected) {
+	protectsArchives := archiveMode && plan.Version == archiveProtectionPlanVersion
+	if (plan.Version != version && !protectsArchives) || plan.ConfigHash != hashString || len(plan.Tables) != len(selected) {
 		return nil, fmt.Errorf("saved snapshot cutoff does not match this configuration; start a new snapshot submission")
 	}
 	reference, err := time.Parse("2006-01-02", plan.ReferenceMonth)
@@ -288,10 +299,18 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 		}
 	}
 	// Validate the complete plan before mutating either runtime configuration.
+	hasProtectedDates := false
 	for key, cfg := range selected {
 		result, ok := plan.Tables[key]
 		if !ok || result.Column != cfg.Column || result.ExcludedRows < 0 {
 			return nil, fmt.Errorf("invalid saved snapshot cutoff for %s", key)
+		}
+		if len(result.ArchiveProtectedDates) > 0 {
+			if !protectsArchives || len(cfg.ArchiveTables) == 0 || result.FullSnapshot ||
+				!validArchiveProtectedDates(result.ArchiveProtectedDates, archiveChecked) {
+				return nil, fmt.Errorf("invalid saved archive protection dates for %s", key)
+			}
+			hasProtectedDates = true
 		}
 		if len(cfg.ArchiveTables) > 0 {
 			if result.FullSnapshot && result.Value == "" && result.ArchiveLastDate == "" && result.ExcludedRows == 0 {
@@ -308,6 +327,9 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 			return nil, fmt.Errorf("invalid saved snapshot cutoff for %s", key)
 		}
 	}
+	if protectsArchives && (!hasProtectedDates || jctx.Metadata[config.IcebergRebuildScopedKey] != jctx.SubmissionID) {
+		return nil, fmt.Errorf("saved archive protection requires protected dates and a scoped snapshot rebuild")
+	}
 	if err := meta.CheckOwnership(ctx, s.offsetSto); err != nil {
 		return nil, err
 	}
@@ -318,6 +340,9 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 	sourceConfigs := make(map[string]config.MySQLTableConfig, len(s.cfg.TableConfigs)+len(selected))
 	for key, cfg := range s.cfg.TableConfigs {
 		sourceConfigs[key] = cfg
+	}
+	if hasProtectedDates {
+		sink.SnapshotArchiveProtectedDates = make(map[string][]string)
 	}
 	for key, result := range plan.Tables {
 		ref := refs[key]
@@ -332,7 +357,10 @@ func (s *Source) resolveSnapshotCutoffs(ctx context.Context, jctx connector.JobC
 		cfg.Filter = fmt.Sprintf("`%s` >= '%s'", result.Column, result.Value)
 		sourceConfigs[key] = cfg
 		filters[key] = config.IcebergSnapshotReplaceFilterConfig{Column: strings.ToLower(result.Column), Op: ">=", Value: result.Value}
-		log.Printf("[mysql][job %s] snapshot_cutoff table=%s column=%s cutoff=%s excluded_rows=%d boundary_month_rows=%d previous_month_rows=%d submission=%s", s.jobID, key, result.Column, result.Value, result.ExcludedRows, result.BoundaryMonthRows, result.PreviousMonthRows, jctx.SubmissionID)
+		if len(result.ArchiveProtectedDates) > 0 {
+			sink.SnapshotArchiveProtectedDates[key] = result.ArchiveProtectedDates
+		}
+		log.Printf("[mysql][job %s] snapshot_cutoff table=%s column=%s cutoff=%s excluded_rows=%d protected_archive_dates=%d boundary_month_rows=%d previous_month_rows=%d submission=%s", s.jobID, key, result.Column, result.Value, result.ExcludedRows, len(result.ArchiveProtectedDates), result.BoundaryMonthRows, result.PreviousMonthRows, jctx.SubmissionID)
 		s.reportProgress(connector.ProgressInfo{Phase: "preflight", Summary: "Snapshot cutoff resolved", Detail: fmt.Sprintf("%s | cutoff %s | %d older/invalid rows excluded", key, result.Value, result.ExcludedRows), CurrentTable: key})
 	}
 	s.cfg.TableConfigs = sourceConfigs

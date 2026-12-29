@@ -1042,6 +1042,17 @@ func TestSnapshotReplaceFilterTrinoSQLBuildsTimestampDelete(t *testing.T) {
 	if query != want {
 		t.Fatalf("query = %q, want %q", query, want)
 	}
+
+	sink.cfg.SnapshotArchiveProtectedDates = map[string][]string{state.sourceKey: {"2026-12-29", "2049-12-03"}}
+	if _, _, err := sink.snapshotReplaceFilterTrinoSQL(state); err == nil {
+		t.Fatal("an append-only snapshot must reject an archive-protected reset")
+	}
+	sink.scopedRebuildToken = "protected-rebuild"
+	query, _, err = sink.snapshotReplaceFilterTrinoSQL(state)
+	want += ` AND CAST("created_at" AS DATE) NOT IN (DATE '2026-12-29', DATE '2049-12-03')`
+	if err != nil || query != want {
+		t.Fatalf("protected query = %q, want %q, err = %v", query, want, err)
+	}
 }
 
 func TestKeyDeleteTrinoSQLBuildsCompositePredicate(t *testing.T) {

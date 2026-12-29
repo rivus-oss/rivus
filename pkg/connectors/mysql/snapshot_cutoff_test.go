@@ -82,8 +82,9 @@ func (s *cutoffTestStore) CheckJobStateCleanup(context.Context, string) error {
 }
 
 type archiveCutoffFixture struct {
-	populated bool
-	lastDate  driver.Value
+	populated      bool
+	lastDate       driver.Value
+	protectedDates []string
 }
 
 type cutoffSQL struct {
@@ -152,7 +153,21 @@ func (c cutoffConn) QueryContext(ctx context.Context, query string, args []drive
 				if !strings.Contains(query, "live.`id` = archived.`id`") || !strings.Contains(query, "live.`CreatedAt` = archived.`CreatedAt`") {
 					return nil, fmt.Errorf("archive overlap must match both key and date")
 				}
-				return &cutoffRows{columns: []string{"date"}, values: [][]driver.Value{{archive.lastDate}}}, nil
+				if len(args) != 1 || args[0].Value != c.state.reference {
+					return nil, fmt.Errorf("archive lookup must use the MySQL reference date")
+				}
+				switch {
+				case strings.Contains(query, "MAX(archived.`CreatedAt`)") && strings.Contains(query, "archived.`CreatedAt` < ?"):
+					return &cutoffRows{columns: []string{"date"}, values: [][]driver.Value{{archive.lastDate}}}, nil
+				case strings.Contains(query, "DISTINCT DATE_FORMAT(archived.`CreatedAt`") && strings.Contains(query, "archived.`CreatedAt` >= ?"):
+					rows := &cutoffRows{columns: []string{"date"}}
+					for _, date := range archive.protectedDates {
+						rows.values = append(rows.values, []driver.Value{date})
+					}
+					return rows, nil
+				default:
+					return nil, fmt.Errorf("archive lookup must separate historical and protected dates: %s", query)
+				}
 			}
 		}
 		if strings.Contains(query, "COUNT(*)") && strings.Contains(query, "WHERE `CreatedAt` < ?") && len(args) == 1 {
