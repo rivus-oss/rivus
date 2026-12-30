@@ -23,6 +23,7 @@ type JobContext struct {
 	JobConfig    *config.JobConfig
 	// Concrete source selection after discovery and pattern expansion.
 	SourceTables []TableRef
+	SourceSchema SchemaProvider
 
 	Retry     config.RetryPolicy
 	MetaStore meta.OffsetStore

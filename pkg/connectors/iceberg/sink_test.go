@@ -24,6 +24,67 @@ type emptyUnauthorizedRESTError struct{}
 func (emptyUnauthorizedRESTError) Error() string { return ": " }
 func (emptyUnauthorizedRESTError) Unwrap() error { return icerest.ErrUnauthorized }
 
+type tablePreflightCatalog struct {
+	icecatalog.Catalog
+	loadErr      error
+	checkErr     error
+	exists       bool
+	createCalls  int
+	createIntent meta.IcebergCommitIntent
+}
+
+func (c *tablePreflightCatalog) LoadTable(context.Context, table.Identifier) (*table.Table, error) {
+	return nil, c.loadErr
+}
+
+func (c *tablePreflightCatalog) CheckTableExists(context.Context, table.Identifier) (bool, error) {
+	return c.exists, c.checkErr
+}
+
+func (c *tablePreflightCatalog) CreateTable(ctx context.Context, _ table.Identifier, _ *iceberglib.Schema, _ ...icecatalog.CreateTableOpt) (*table.Table, error) {
+	c.createCalls++
+	c.createIntent, _ = ctx.Value(icebergIntentKey{}).(meta.IcebergCommitIntent)
+	return &table.Table{}, nil
+}
+
+func TestLoadOrCreateTableRequiresEvidenceOfAbsence(t *testing.T) {
+	loadErr := errors.New("catalog could not read existing metadata")
+	checkErr := errors.New("catalog existence check unavailable")
+	for _, tc := range []struct {
+		name       string
+		loadErr    error
+		checkErr   error
+		exists     bool
+		wantCreate bool
+	}{
+		{name: "inconclusive catalog reads", loadErr: loadErr, checkErr: checkErr},
+		{name: "registered table cannot be loaded", loadErr: loadErr, exists: true},
+		{name: "existence check confirms absence", loadErr: loadErr, wantCreate: true},
+		{name: "load confirms absence", loadErr: icecatalog.ErrNoSuchTable, checkErr: checkErr, wantCreate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := &tablePreflightCatalog{loadErr: tc.loadErr, checkErr: tc.checkErr, exists: tc.exists}
+			store := newGuardTestStore()
+			sink := &Sink{catalog: catalog, jobID: "job", stateKey: "state", offsetSto: store}
+			schema := &model.TableSchema{Columns: []model.TableColumn{{Name: "id", DataType: "int", IsPK: true}}}
+			_, created, err := sink.loadOrCreateTable(context.Background(), "bronze", "orders", schema, []string{"id"})
+			if !tc.wantCreate {
+				if !errors.Is(err, tc.loadErr) || created || catalog.createCalls != 0 {
+					t.Fatalf("catalog read failure attempted table creation: created=%v calls=%d err=%v", created, catalog.createCalls, err)
+				}
+				if tc.checkErr != nil && !errors.Is(err, tc.checkErr) {
+					t.Fatalf("existence check error was lost: %v", err)
+				}
+			} else if err != nil || !created || catalog.createCalls != 1 || catalog.createIntent.Operation != "create_table" {
+				t.Fatalf("confirmed absence did not issue one guarded create: created=%v calls=%d err=%v", created, catalog.createCalls, err)
+			}
+			if len(store.intents) != 0 || store.saveCount != 0 {
+				t.Fatalf("unexpected outstanding intents or checkpoint write: intents=%d saves=%d", len(store.intents), store.saveCount)
+			}
+		})
+	}
+}
+
 type namespaceCatalogStub struct {
 	icecatalog.Catalog
 	checkExists bool

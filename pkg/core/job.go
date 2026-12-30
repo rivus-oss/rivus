@@ -1737,6 +1737,7 @@ func (j *Job) startWithMode(mode config.JobMode) (err error) {
 	if lister, ok := src.(connector.TableLister); ok {
 		jctx.SourceTables = append([]connector.TableRef(nil), lister.Tables()...)
 	}
+	jctx.SourceSchema, _ = src.(connector.SchemaProvider)
 	if resolver, ok := src.(connector.SnapshotScopeResolver); ok {
 		sinkCfg, err = resolver.ResolveSnapshotScope(ctx, jctx)
 		if err != nil {

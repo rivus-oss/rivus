@@ -54,6 +54,8 @@ type Sink struct {
 	recoveryPolicy       *config.RetryPolicy
 	recoveryWait         func(context.Context, time.Duration) error
 	recoveryOperation    string
+	recoverySource       connector.SchemaProvider
+	recoverySourceTables []connector.TableRef
 	offsetSto            meta.OffsetStore
 	progress             connector.ProgressReporter
 	catalog              icecatalog.Catalog
@@ -246,14 +248,11 @@ var globalCommitLimiter struct {
 }
 
 func NewSink(jobID, stateKey, jobName string, cfg config.IcebergConfig, retry config.RetryPolicy, offsetSto meta.OffsetStore, progress connector.ProgressReporter) (*Sink, error) {
-	return newSinkWithRebuild(jobID, stateKey, jobName, cfg, retry, offsetSto, progress, "")
+	jctx := connector.JobContext{JobID: jobID, MetaKey: stateKey, JobName: jobName, Retry: retry, MetaStore: offsetSto, ReportProgress: progress}
+	return newSinkWithRebuildMode(jctx, cfg, "", false)
 }
 
-func newSinkWithRebuild(jobID, stateKey, jobName string, cfg config.IcebergConfig, retry config.RetryPolicy, offsetSto meta.OffsetStore, progress connector.ProgressReporter, scopedToken string) (*Sink, error) {
-	return newSinkWithRebuildMode(jobID, stateKey, jobName, cfg, retry, offsetSto, progress, scopedToken, false)
-}
-
-func newSinkWithRebuildMode(jobID, stateKey, jobName string, cfg config.IcebergConfig, retry config.RetryPolicy, offsetSto meta.OffsetStore, progress connector.ProgressReporter, scopedToken string, native bool) (*Sink, error) {
+func newSinkWithRebuildMode(jctx connector.JobContext, cfg config.IcebergConfig, scopedToken string, native bool) (*Sink, error) {
 	cfg.AutoMigration = normalizeAutoMigrationConfig(cfg.AutoMigration)
 	if err := validateAutoMigrationConfig(cfg.AutoMigration); err != nil {
 		return nil, err
@@ -309,19 +308,24 @@ func newSinkWithRebuildMode(jobID, stateKey, jobName string, cfg config.IcebergC
 	sink := &Sink{
 		scopedRebuildToken: scopedToken,
 		scopedNativeWrites: native,
-		jobID:              jobID,
-		stateKey:           stateKey,
-		jobName:            strings.TrimSpace(jobName),
+		jobID:              jctx.JobID,
+		stateKey:           jctx.MetaKey,
+		jobName:            strings.TrimSpace(jctx.JobName),
 		cfg:                cfg,
-		retry:              retry,
-		offsetSto:          offsetSto,
-		progress:           progress,
+		retry:              jctx.Retry,
+		offsetSto:          jctx.MetaStore,
+		progress:           jctx.ReportProgress,
 		catalog:            cat,
 		sourceSchemas:      make(map[string]*model.TableSchema),
 		states:             make(map[string]*tableState),
 	}
-	if strings.TrimSpace(stateKey) != "" || offsetSto != nil {
-		sink.recoveryPolicy = automaticRecoveryPolicy(retry)
+	if strings.TrimSpace(jctx.MetaKey) != "" || jctx.MetaStore != nil {
+		sink.recoveryPolicy = automaticRecoveryPolicy(jctx.Retry)
+	}
+	if jctx.SourceType == "mysql" && (jctx.Mode == config.JobModeLatestOffset ||
+		(jctx.Mode == config.JobModeResume && jctx.StoredMode != config.JobModeSnapshotOnly)) {
+		sink.recoverySource = jctx.SourceSchema
+		sink.recoverySourceTables = jctx.SourceTables
 	}
 	recoveryCtx, cancelRecovery := context.WithTimeout(context.Background(), catalogInitTimeout)
 	recoveryErr := sink.reconcileAutomatically(recoveryCtx)
@@ -330,13 +334,13 @@ func newSinkWithRebuildMode(jobID, stateKey, jobName string, cfg config.IcebergC
 		return nil, recoveryErr
 	}
 	sink.equalityCommitter = rivusEqualityCommitter{sink: sink}
-	sink.maintenance = newTableMaintenanceMonitor(jobID, sink.jobName, cfg, sink)
-	sink.maintenanceSignals, err = newNativeMaintenanceSignaler(jobID, cfg)
+	sink.maintenance = newTableMaintenanceMonitor(jctx.JobID, sink.jobName, cfg, sink)
+	sink.maintenanceSignals, err = newNativeMaintenanceSignaler(jctx.JobID, cfg)
 	if err != nil {
 		return nil, err
 	}
 	if snapshotRollingEnabled(cfg) || native {
-		spoolDir, err := prepareSnapshotSpoolDirectory(cfg.SnapshotSpoolDirectory, jobID, stateKey)
+		spoolDir, err := prepareSnapshotSpoolDirectory(cfg.SnapshotSpoolDirectory, jctx.JobID, jctx.MetaKey)
 		if err != nil {
 			return nil, err
 		}
@@ -3622,6 +3626,15 @@ func (s *Sink) loadOrCreateTable(ctx context.Context, namespace, tableName strin
 			return nil, false, s.operationError(fmt.Sprintf("load table target=%q", tableKey(namespace, tableName)), err)
 		}
 		return tbl, false, nil
+	}
+	// A load failure and an inconclusive existence check do not establish
+	// absence. Creating during a read outage can leave a PREPARED receipt for
+	// a table that was already registered.
+	if existsErr != nil && !errors.Is(err, icecatalog.ErrNoSuchTable) {
+		return nil, false, s.operationError(
+			fmt.Sprintf("check table target=%q", tableKey(namespace, tableName)),
+			fmt.Errorf("load failed: %w; existence check failed: %w", err, existsErr),
+		)
 	}
 
 	sc, err := buildIcebergSchema(schema, pkCols)

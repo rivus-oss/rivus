@@ -35,7 +35,7 @@ func Register(reg *connector.Registry) {
 		if jctx.SubmissionID != "" && jctx.Metadata[config.IcebergRebuildScopedKey] == jctx.SubmissionID {
 			scopedToken = jctx.SubmissionID
 		}
-		sink, err := newSinkWithRebuildMode(jctx.JobID, jctx.MetaKey, jctx.JobName, icfg, jctx.Retry, jctx.MetaStore, jctx.ReportProgress, scopedToken, native)
+		sink, err := newSinkWithRebuildMode(jctx, icfg, scopedToken, native)
 		if err != nil {
 			return nil, err
 		}

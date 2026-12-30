@@ -275,8 +275,16 @@ func (s *Sink) checkIcebergRecovery(ctx context.Context) error {
 		if intent.Status != meta.IcebergCommitPrepared && intent.Status != meta.IcebergCommitCommitted {
 			return util.Permanent(fmt.Errorf("Iceberg recovery BLOCKED operation=%s invalid status=%s", intent.OperationID, intent.Status))
 		}
-		if err := s.proveIcebergIntent(ctx, intent); err != nil {
-			return util.Permanent(fmt.Errorf("Iceberg recovery BLOCKED job=%s operation_id=%s batch=%s status=%s kind=%s: %w", s.jobID, intent.OperationID, intent.BatchID, intent.Status, intent.Kind, err))
+		tbl, proofErr := s.loadProvenIcebergTable(ctx, intent)
+		if proofErr != nil {
+			archived, archiveErr := s.archiveSupersededCreate(ctx, intent, tbl, offset, snapshot, progress)
+			if archiveErr != nil {
+				proofErr = errors.Join(proofErr, archiveErr)
+			}
+			if archived {
+				continue
+			}
+			return util.Permanent(fmt.Errorf("Iceberg recovery BLOCKED job=%s operation_id=%s batch=%s status=%s kind=%s: %w", s.jobID, intent.OperationID, intent.BatchID, intent.Status, intent.Kind, proofErr))
 		}
 		if err := meta.CheckOwnership(ctx, s.offsetSto); err != nil {
 			return util.Permanent(err)

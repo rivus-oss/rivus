@@ -136,10 +136,7 @@ func (s *Sink) loadProvenIcebergTable(ctx context.Context, intent meta.IcebergCo
 	if err != nil {
 		return nil, fmt.Errorf("load recovery target: %w", err)
 	}
-	if err := verifyIcebergCommitMarker(tbl, intent); err != nil {
-		return nil, err
-	}
-	return tbl, nil
+	return tbl, verifyIcebergCommitMarker(tbl, intent)
 }
 
 func verifyIcebergCommitMarker(tbl *icetable.Table, intent meta.IcebergCommitIntent) error {
